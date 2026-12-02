@@ -1433,6 +1433,45 @@ def _can_access_meal_plan(plan, user=None):
 
 # ---------------------------------------------------------------- AUTH -----
 
+def _send_auth_email(user, *, purpose: str):
+    """Envoie confirmation ou reset. Lève ValueError si Resend KO."""
+    from app.email_auth import (
+        confirmation_email_content, make_email_token, reset_password_email_content,
+    )
+    from app.mail import send_email
+
+    to = (user.email or user.username or '').strip()
+    if not to or '@' not in to:
+        raise ValueError('Adresse email manquante')
+    if purpose == 'email_confirm':
+        token = make_email_token(user_id=user.id, purpose='email_confirm', hours=48)
+        subject, text, html = confirmation_email_content(user.display_name or to, token)
+    elif purpose == 'password_reset':
+        token = make_email_token(user_id=user.id, purpose='password_reset', hours=2)
+        subject, text, html = reset_password_email_content(user.display_name or to, token)
+    else:
+        raise ValueError('purpose invalide')
+    return send_email(to=to, subject=subject, text=text, html=html)
+
+
+def _auth_result_page(title: str, message: str, *, ok: bool = True):
+    color = '#E8FF47' if ok else '#FF3B4E'
+    deep = 'farmness://auth/confirmed' if ok else 'farmness://auth/login'
+    html = f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{title}</title></head>
+<body style="margin:0;background:#0A0B0D;color:#EEF1F5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+  <div style="max-width:440px;margin:0 auto;padding:48px 24px;text-align:center;">
+    <div style="font-size:22px;font-weight:800;letter-spacing:2px;margin-bottom:28px;">FARMNESS</div>
+    <h1 style="font-size:22px;margin:0 0 12px;">{title}</h1>
+    <p style="color:#C5CAD3;line-height:1.5;margin:0 0 28px;">{message}</p>
+    <a href="{deep}" style="display:inline-block;background:{color};color:#0A0B0D;text-decoration:none;
+      font-weight:800;padding:14px 22px;border-radius:10px;">Ouvrir Farmness</a>
+  </div>
+</body></html>"""
+    return html, 200, {'Content-Type': 'text/html; charset=utf-8'}
+
+
 @api_bp.post('/auth/login')
 def login():
     if rate_limited('login', limit=LOGIN_LIMIT, window_sec=LOGIN_WINDOW_SEC):
@@ -1518,6 +1557,116 @@ def register():
     hit('register')
     token = generate_token(user)
     return jsonify({'token': token, 'user': user.to_dict()}), 201
+
+
+@api_bp.post('/auth/forgot-password')
+def forgot_password():
+    # Bucket séparé du login : des échecs de connexion ne doivent pas bloquer le reset.
+    if rate_limited('forgot_password', limit=12, window_sec=LOGIN_WINDOW_SEC):
+        return jsonify({'error': 'Trop de demandes. Réessaie dans quelques minutes.'}), 429
+    data = request.get_json(silent=True) or {}
+    raw = (data.get('email') or data.get('username') or '').strip()
+    ok_payload = {
+        'ok': True,
+        'message': (
+            'Si un compte existe avec cette adresse, tu recevras un email pour réinitialiser ton mot de passe. '
+            'Pense à vérifier les spams.'
+        ),
+    }
+    if not raw:
+        return jsonify(ok_payload)
+    hit('forgot_password')
+    # Même résolution que le login (email OU username), pour ne pas rater les comptes.
+    user = _find_user_by_login(raw)
+    if user and not user.is_demo:
+        try:
+            _send_auth_email(user, purpose='password_reset')
+        except ValueError as exc:
+            # Ne pas révéler l’échec au client (anti-énumération), mais journaliser.
+            print(f'[forgot-password] envoi échoué user_id={user.id}: {exc}')
+            try:
+                log_security_event(
+                    'email_send_failed',
+                    severity='warning',
+                    detail={'purpose': 'password_reset', 'error': str(exc)[:200]},
+                    user_id=user.id,
+                )
+            except Exception:
+                pass
+    return jsonify(ok_payload)
+
+
+@api_bp.get('/auth/reset-password')
+def reset_password_page():
+    import os
+    from html import escape as html_escape
+    token = (request.args.get('token') or '').strip()
+    if not token:
+        return _auth_result_page('Lien invalide', 'Ce lien de réinitialisation est incomplet.', ok=False)
+    safe_token = html_escape(token, quote=True)
+    base = (os.environ.get('PUBLIC_BASE_URL') or '').rstrip('/')
+    action = f'{base}/api/auth/reset-password' if base else '/api/auth/reset-password'
+    safe_action = html_escape(action, quote=True)
+    html = f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Nouveau mot de passe</title></head>
+<body style="margin:0;background:#0A0B0D;color:#EEF1F5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+  <div style="max-width:440px;margin:0 auto;padding:48px 24px;">
+    <div style="font-size:22px;font-weight:800;letter-spacing:2px;margin-bottom:28px;text-align:center;">FARMNESS</div>
+    <h1 style="font-size:20px;margin:0 0 8px;text-align:center;">Nouveau mot de passe</h1>
+    <p style="color:#C5CAD3;text-align:center;margin:0 0 24px;">8 caractères minimum.</p>
+    <form method="POST" action="{safe_action}" style="display:flex;flex-direction:column;gap:12px;">
+      <input type="hidden" name="token" value="{safe_token}"/>
+      <input type="password" name="password" required minlength="8" placeholder="Nouveau mot de passe"
+        style="padding:14px 16px;border-radius:10px;border:1px solid #343841;background:#181B20;color:#EEF1F5;font-size:16px;"/>
+      <input type="password" name="password_confirm" required minlength="8" placeholder="Confirmer"
+        style="padding:14px 16px;border-radius:10px;border:1px solid #343841;background:#181B20;color:#EEF1F5;font-size:16px;"/>
+      <button type="submit" style="margin-top:8px;padding:14px;border:0;border-radius:10px;background:#E8FF47;
+        color:#0A0B0D;font-weight:800;font-size:16px;cursor:pointer;">Enregistrer</button>
+    </form>
+  </div>
+</body></html>"""
+    return html, 200, {'Content-Type': 'text/html; charset=utf-8'}
+
+
+@api_bp.post('/auth/reset-password')
+def reset_password():
+    from app.email_auth import parse_email_token
+
+    data = request.get_json(silent=True) or {}
+    # Support formulaire HTML (application/x-www-form-urlencoded)
+    token = (data.get('token') or request.form.get('token') or '').strip()
+    password = data.get('password') or request.form.get('password') or ''
+    password_confirm = data.get('password_confirm') or request.form.get('password_confirm') or password
+    wants_html = 'text/html' in (request.headers.get('Accept') or '') or bool(request.form)
+
+    def fail(msg: str, code=400):
+        if wants_html and not request.is_json:
+            return _auth_result_page('Échec', msg, ok=False)
+        return jsonify({'error': msg}), code
+
+    if not token:
+        return fail('Lien invalide')
+    if len(password) < 8:
+        return fail('Mot de passe trop court (8 caractères min.)')
+    if password != password_confirm:
+        return fail('Les mots de passe ne correspondent pas')
+    try:
+        user_id = parse_email_token(token, 'password_reset')
+    except Exception:
+        return fail('Ce lien a expiré. Demande une nouvelle réinitialisation.', 400)
+    user = User.query.get(user_id)
+    if not user or user.is_demo:
+        return fail('Compte introuvable', 404)
+    user.set_password(password)
+    db.session.commit()
+    if wants_html and not request.is_json:
+        return _auth_result_page(
+            'Mot de passe mis à jour',
+            'Tu peux ouvrir Farmness et te connecter avec ton nouveau mot de passe.',
+            ok=True,
+        )
+    return jsonify({'ok': True, 'message': 'Mot de passe mis à jour. Tu peux te connecter.'})
 
 
 @api_bp.get('/auth/me')
