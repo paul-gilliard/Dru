@@ -683,7 +683,7 @@ def call_claude_parse(*, extract: dict, hint: str | None, filename: str) -> dict
 
     model = (os.environ.get('ANTHROPIC_PROGRAM_IMPORT_MODEL') or CLAUDE_MODEL).strip()
     client = anthropic.Anthropic(api_key=api_key)
-    create_kwargs = {
+    create_kwargs: dict[str, Any] = {
         'model': model,
         'max_tokens': 8192,
         'system': SYSTEM_PROMPT,
@@ -695,6 +695,7 @@ def call_claude_parse(*, extract: dict, hint: str | None, filename: str) -> dict
     try:
         msg = client.messages.create(**create_kwargs)
     except TypeError:
+        # SDK trop vieux pour output_config — retry sans
         create_kwargs.pop('output_config', None)
         msg = client.messages.create(**create_kwargs)
     parts = []

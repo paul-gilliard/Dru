@@ -34,7 +34,7 @@ def _repo_root() -> Path:
     for parent in (here.parents[1], here.parents[2]):
         if (parent / 'data' / 'machine-catalog').exists():
             return parent
-    return here.parents[1]
+    return here.parents[2]
 
 
 def catalog_json_path() -> Path:

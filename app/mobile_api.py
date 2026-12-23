@@ -11,9 +11,12 @@ from app.models import (
     User, Availability, Program, ProgramSession, ExerciseEntry,
     JournalEntry, PerformanceEntry, Exercise, Food, MealPlan, MealEntry,
     MealEntryEquivalent, Objective, MobileWeeklyBilanMarking, CoachingInvitation,
-    BankChangeRequest, MUSCLE_GROUPS, WeeklyBilanMarking, SubscriptionPayment,
-    SecurityEvent, CoachAthletePrivateNote, AthleteExercisePersonalNote,
+    BankChangeRequest, MUSCLE_GROUPS, WeeklyBilanMarking,
+    SubscriptionPayment, SecurityEvent, CoachAthletePrivateNote, AthleteExercisePersonalNote,
 )
+
+# series_number réservé : remarque exercice → coach (Easy Bilan), pas une série loguée.
+COACH_REMARK_SERIES = 0
 from app.auth_security import (
     honeypot_triggered, hit, looks_like_bot_identity, rate_limited,
     LOGIN_LIMIT, LOGIN_WINDOW_SEC, REGISTER_LIMIT, REGISTER_WINDOW_SEC,
@@ -25,32 +28,12 @@ import json
 
 api_bp = Blueprint('api', __name__)
 
-# series_number réservé : remarque exercice → coach (Easy Bilan), pas une série loguée.
-COACH_REMARK_SERIES = 0
-
 
 def _program_tree_query():
     """Programme + séances + exercices en 3 requêtes au lieu d'un N+1 par séance."""
     return Program.query.options(
         selectinload(Program.sessions).selectinload(ProgramSession.exercises)
     )
-
-_muscle_map_cache = {"at": 0.0, "data": None}
-
-
-def _exercise_muscle_by_name():
-    """Map nom->muscle with 60s cache (avoid full Exercise.load on every stats call)."""
-    import time
-    now = time.time()
-    cached = _muscle_map_cache.get("data")
-    if cached is not None and (now - float(_muscle_map_cache.get("at") or 0)) < 60:
-        return cached
-    rows = db.session.query(Exercise.name, Exercise.muscle_group).all()
-    data = {name: muscle for name, muscle in rows}
-    _muscle_map_cache["at"] = now
-    _muscle_map_cache["data"] = data
-    return data
-
 
 # Seed démo (~400 perfs + journal) : ne jamais bloquer deux fois le même coach.
 _demo_seed_lock = threading.Lock()
@@ -208,6 +191,18 @@ def _fold_bank_name(name: str) -> str:
         ord('ç'): 'c', ord('ń'): 'n', ord('ñ'): 'n',
     }
     return (name or '').lower().translate(table)
+
+
+def _fold_stats_exercise_name(name: str) -> str:
+    """Casse + accents + suffixe « (…) » final — aligné sur le regroupement stats mobile."""
+    import unicodedata
+    text = (name or '').strip().lower()
+    if not text:
+        return ''
+    decomposed = unicodedata.normalize('NFD', text)
+    text = ''.join(c for c in decomposed if unicodedata.category(c) != 'Mn')
+    text = re.sub(r'\s*\([^)]*\)\s*$', '', text).strip()
+    return text
 
 
 _BANK_NAME_STOPWORDS = frozenset({
@@ -436,9 +431,37 @@ def _find_similar_bank_items(kind: str, name: str, *, muscle_group=None, brand=N
     return results[:limit]
 
 
+def _similars_for_bank_request(req: BankChangeRequest) -> list[dict]:
+    try:
+        payload = json.loads(req.payload or '{}')
+    except (TypeError, ValueError):
+        payload = {}
+    target = None
+    if req.kind == 'exercise':
+        target = Exercise.query.get(req.target_id)
+    elif req.kind == 'food':
+        target = Food.query.get(req.target_id)
+    name = payload.get('name') or (target.name if target else '')
+    muscle = payload.get('muscle_group') or (getattr(target, 'muscle_group', None) if target else None)
+    brand = payload.get('brand') or (getattr(target, 'brand', None) if target else None)
+    # Exclure la cible perso ; pour une modif commune, exclure l’entrée elle-même
+    exclude_id = req.target_id
+    return _find_similar_bank_items(
+        req.kind,
+        name,
+        muscle_group=muscle,
+        brand=brand,
+        exclude_id=exclude_id,
+        limit=10,
+    )
 
-def _queue_promote_to_common(kind, target, requester):
-    """Crée (ou réutilise) une demande Superadmin pour publier une entrée perso en commune."""
+
+def _queue_promote_to_common(kind, target, requester, share_youtube=True):
+    """Crée (ou réutilise) une demande Superadmin pour publier une entrée perso en commune.
+
+    share_youtube=False : le lien YouTube reste sur la version perso et n'est pas
+    proposé à la banque commune (le coach refuse la diffusion du lien).
+    """
     if target is None or getattr(target, 'owner_id', None) is None:
         return None
     pending = (
@@ -452,19 +475,46 @@ def _queue_promote_to_common(kind, target, requester):
         except (TypeError, ValueError):
             payload = {}
         if payload.get('action') == 'promote_to_common':
+            # Met à jour le payload (ex. choix YouTube au re-submit média)
+            if kind == 'exercise':
+                yt = target.youtube_url if share_youtube else None
+                payload['youtube_url'] = yt
+                payload['share_youtube'] = bool(share_youtube and target.youtube_url)
+                payload['animation_slug'] = target.animation_slug
+                payload['custom_gif_url'] = target.custom_gif_url
+                payload['media_status'] = (
+                    'approved' if (yt or target.custom_gif_url or target.animation_slug) else 'none'
+                )
+                payload['name'] = _public_name_from_personal(target.name, requester)
+                payload['muscle_group'] = target.muscle_group
+                row.payload = json.dumps(payload, ensure_ascii=False)
+                if target.youtube_url and not share_youtube:
+                    row.message = 'Proposition partagée (YouTube non inclus)'
+                elif target.youtube_url or target.custom_gif_url or target.animation_slug:
+                    row.message = 'Proposition avec média'
+                else:
+                    row.message = 'Proposition pour la banque partagée'
             return row
 
     public_name = _public_name_from_personal(target.name, requester)
     if kind == 'exercise':
+        yt = target.youtube_url if share_youtube else None
         payload = {
             'action': 'promote_to_common',
             'name': public_name,
             'muscle_group': target.muscle_group,
             'animation_slug': target.animation_slug,
-            'youtube_url': target.youtube_url,
+            'youtube_url': yt,
             'custom_gif_url': target.custom_gif_url,
-            'media_status': 'approved' if (target.youtube_url or target.custom_gif_url or target.animation_slug) else 'none',
+            'share_youtube': bool(share_youtube and target.youtube_url),
+            'media_status': 'approved' if (yt or target.custom_gif_url or target.animation_slug) else 'none',
         }
+        if target.youtube_url and not share_youtube:
+            msg = 'Proposition partagée (YouTube non inclus)'
+        elif yt or target.custom_gif_url or target.animation_slug:
+            msg = 'Proposition avec média'
+        else:
+            msg = 'Proposition pour la banque partagée'
     else:
         payload = {
             'action': 'promote_to_common',
@@ -479,12 +529,13 @@ def _queue_promote_to_common(kind, target, requester):
             'fiber': target.fiber,
             'salt': target.salt,
         }
+        msg = 'Proposition pour la banque partagée'
     req = BankChangeRequest(
         kind=kind,
         target_id=target.id,
         requester_id=requester.id,
         payload=json.dumps(payload, ensure_ascii=False),
-        message='Publication en banque commune',
+        message=msg,
         status='pending',
     )
     db.session.add(req)
@@ -493,7 +544,7 @@ def _queue_promote_to_common(kind, target, requester):
 
 
 def _retarget_exercise_name(old_name, new_name, athlete_id=None):
-    """Renomme les refs programme + perfs. Ne crée / ne supprime aucune séance."""
+    """Garde programmes + historique perfs alignés quand un exo est renommé (GIF / promo banque)."""
     old_name = (old_name or '').strip()
     new_name = (new_name or '').strip()
     if not old_name or not new_name or old_name == new_name:
@@ -619,6 +670,7 @@ def _build_common_exercise_duplicate_clusters(*, muscle_group=None, q=None, limi
         max_link = 0.0
         for idx in indices:
             ex = rows[idx]
+            # Meilleur score de lien vers un autre membre du cluster
             link = 0.0
             for other in indices:
                 if other == idx:
@@ -663,10 +715,11 @@ def _build_common_exercise_duplicate_clusters(*, muscle_group=None, q=None, limi
 
 def _promote_personal_to_common(kind, target, payload):
     """
-    Passe une entrée perso en commune SANS toucher à la structure des programmes :
-    - renomme (retire le suffixe utilisateur) + owner_id = None
-    - retarget ExerciseEntry / PerformanceEntry (ou MealEntry pour les aliments)
-    - si une commune du même nom existe déjà : fusionne dessus puis supprime la perso
+    Passe une entrée perso en commune SANS dédoubler :
+    - renomme (retire le suffixe utilisateur)
+    - owner_id = None
+    - si une commune du même nom existe déjà : fusionne médias/macros dessus,
+      retarget les refs (ExerciseEntry + PerformanceEntry) puis supprime la perso
     Returns (common_entry, error_response_or_None)
     """
     if target.owner_id is None:
@@ -704,13 +757,12 @@ def _promote_personal_to_common(kind, target, payload):
             if payload.get('muscle_group') in MUSCLE_GROUPS:
                 existing.muscle_group = muscle
             apply_ex_media(existing)
-            # Rename refs FIRST, then drop the perso row (jamais de cascade sur les séances).
             _retarget_exercise_name(old_name, existing.name)
             db.session.delete(target)
             db.session.flush()
             return existing, None
 
-        # Conversion in-place perso → commune (même id, nouveau nom public)
+        # Conversion in-place de la perso → commune
         target.name = public_name
         target.muscle_group = muscle
         target.owner_id = None
@@ -719,6 +771,7 @@ def _promote_personal_to_common(kind, target, payload):
         db.session.flush()
         return target, None
 
+    # Food
     existing = Food.query.filter(
         Food.name == public_name,
         Food.id != target.id,
@@ -734,6 +787,7 @@ def _promote_personal_to_common(kind, target, payload):
                 setattr(existing, field, payload[field])
             elif getattr(target, field, None) is not None and getattr(existing, field, None) is None:
                 setattr(existing, field, getattr(target, field))
+        # Retarget les lignes de repas / plans qui pointaient vers la perso
         MealEntry.query.filter_by(food_id=target.id).update(
             {'food_id': existing.id}, synchronize_session=False,
         )
@@ -754,13 +808,22 @@ def _promote_personal_to_common(kind, target, payload):
 
 
 def _bank_owner_scope_id():
-    """Pour lister les entrées perso visibles avec la banque commune."""
+    """Pour lister les entrées perso visibles avec la banque commune.
+
+    Retourne :
+      - athlete id / coach id : communs + perso de ce scope
+      - None : communs seulement
+      - '__all__' : tout (superadmin sans filtre owner)
+    """
     user = request.current_user
     if user.role == 'athlete':
         return user.id
     requested = request.args.get('athlete_id') or request.args.get('owner_id')
     if user.role == 'admin':
-        return int(requested) if requested else None
+        if requested:
+            return int(requested)
+        # Superadmin : toute la banque (communs + perso) pour rattacher les GIFs.
+        return '__all__'
     if user.role == 'coach' and requested:
         aid = int(requested)
         if User.query.filter_by(id=aid, role='athlete', coach_id=user.id).first():
@@ -770,10 +833,89 @@ def _bank_owner_scope_id():
 
 
 def _bank_visibility_filter(model, owner_scope_id):
-    from sqlalchemy import or_
+    from sqlalchemy import or_, true
+    if owner_scope_id == '__all__':
+        return true()
     if owner_scope_id is None:
         return model.owner_id.is_(None)
     return or_(model.owner_id.is_(None), model.owner_id == owner_scope_id)
+
+
+# Cache process des aliments communs : évite un LIKE '%q%' MySQL à chaque frappe (~5s).
+_FOOD_COMMON_CACHE = {'at': 0.0, 'rows': None}
+_FOOD_COMMON_TTL_S = 300.0
+
+
+def _invalidate_food_search_cache():
+    _FOOD_COMMON_CACHE['at'] = 0.0
+    _FOOD_COMMON_CACHE['rows'] = None
+
+
+def _food_lean_dict(food):
+    return {
+        'id': food.id,
+        'name': food.name,
+        'brand': food.brand,
+        'kcal': food.kcal,
+        'proteins': food.proteins,
+        'lipids': food.lipids,
+        'carbs': food.carbs,
+        'owner_id': food.owner_id,
+        'is_personal': food.owner_id is not None,
+    }
+
+
+def _cached_common_foods_lean():
+    import time
+    now = time.time()
+    if (
+        _FOOD_COMMON_CACHE['rows'] is not None
+        and (now - float(_FOOD_COMMON_CACHE['at'] or 0)) < _FOOD_COMMON_TTL_S
+    ):
+        return _FOOD_COMMON_CACHE['rows']
+    rows = [
+        _food_lean_dict(f)
+        for f in Food.query.filter(Food.owner_id.is_(None)).order_by(Food.name).all()
+    ]
+    _FOOD_COMMON_CACHE['rows'] = rows
+    _FOOD_COMMON_CACHE['at'] = now
+    return rows
+
+
+def _personal_foods_lean(owner_scope_id):
+    if owner_scope_id in (None, '__all__'):
+        if owner_scope_id == '__all__':
+            return [
+                _food_lean_dict(f)
+                for f in Food.query.filter(Food.owner_id.isnot(None)).order_by(Food.name).all()
+            ]
+        return []
+    return [
+        _food_lean_dict(f)
+        for f in Food.query.filter(Food.owner_id == int(owner_scope_id)).order_by(Food.name).all()
+    ]
+
+
+def _filter_foods_by_query(rows, search, limit=40):
+    from app.food_equivalents import fold_food_text
+    q = fold_food_text(search).strip()
+    if not q:
+        return list(rows)[:limit]
+    starts = []
+    contains = []
+    for row in rows:
+        name = fold_food_text(row.get('name') or '')
+        brand = fold_food_text(row.get('brand') or '')
+        if q not in name and q not in brand:
+            continue
+        words = name.replace('-', ' ').split()
+        if name.startswith(q) or any(w.startswith(q) for w in words):
+            starts.append(row)
+        else:
+            contains.append(row)
+        if len(starts) >= limit:
+            break
+    return (starts + contains)[:limit]
 
 
 def _has_independent(user=None):
@@ -874,165 +1016,6 @@ def _link_athlete_to_coach(athlete, coach_id):
         athlete.coach_associated_at = datetime.utcnow()
 
 
-
-
-def _purge_user_data(user_id):
-    # Les athlètes de démo du compte n'ont aucune raison de survivre à leur coach.
-    for demo in User.query.filter_by(role='athlete', coach_id=user_id, is_demo=True).all():
-        _purge_user_data(demo.id)
-        db.session.delete(demo)
-
-    CoachingInvitation.query.filter(
-        (CoachingInvitation.coach_id == user_id) | (CoachingInvitation.athlete_id == user_id)
-    ).delete(synchronize_session=False)
-    User.query.filter_by(coach_id=user_id).update(
-        {'coach_id': None, 'coach_associated_at': None}, synchronize_session=False,
-    )
-
-    # Bibliothèque templates du coach
-    for tmpl in Program.query.filter_by(coach_id=user_id, is_template=True).all():
-        db.session.delete(tmpl)
-    for tmpl in MealPlan.query.filter_by(coach_id=user_id, is_template=True).all():
-        db.session.delete(tmpl)
-    programs = Program.query.filter_by(athlete_id=user_id).all()
-    for program in programs:
-        session_ids = [s.id for s in program.sessions]
-        if session_ids:
-            PerformanceEntry.query.filter(
-                PerformanceEntry.program_session_id.in_(session_ids)
-            ).update({PerformanceEntry.program_session_id: None}, synchronize_session=False)
-        db.session.delete(program)
-
-    Program.query.filter_by(coach_id=user_id).update({'coach_id': None}, synchronize_session=False)
-
-    plan_ids = [p.id for p in MealPlan.query.filter_by(athlete_id=user_id).all()]
-    if plan_ids:
-        MealEntry.query.filter(MealEntry.meal_plan_id.in_(plan_ids)).delete(synchronize_session=False)
-    MealPlan.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
-    MealPlan.query.filter_by(coach_id=user_id).update({'coach_id': None}, synchronize_session=False)
-
-    MobileWeeklyBilanMarking.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
-    try:
-        WeeklyBilanMarking.query.filter(
-            (WeeklyBilanMarking.coach_id == user_id) | (WeeklyBilanMarking.athlete_id == user_id)
-        ).delete(synchronize_session=False)
-    except Exception:
-        pass
-    try:
-        SubscriptionPayment.query.filter(
-            (SubscriptionPayment.user_id == user_id) | (SubscriptionPayment.resolved_by_id == user_id)
-        ).delete(synchronize_session=False)
-    except Exception:
-        pass
-    JournalEntry.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
-    PerformanceEntry.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
-    Objective.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
-    BankChangeRequest.query.filter(
-        (BankChangeRequest.requester_id == user_id) | (BankChangeRequest.reviewed_by_id == user_id)
-    ).delete(synchronize_session=False)
-    Exercise.query.filter_by(owner_id=user_id).delete(synchronize_session=False)
-    Food.query.filter_by(owner_id=user_id).delete(synchronize_session=False)
-
-
-def _athlete_summary_batch(athletes):
-    """Résumé dashboard coach : 2 requêtes agrégées (+ la liste athlètes = ≤3)."""
-    from sqlalchemy import func, literal, union_all
-
-    if not athletes:
-        return []
-    athlete_ids = [a.id for a in athletes]
-
-    last_journal_rows = (
-        db.session.query(JournalEntry.athlete_id, func.max(JournalEntry.entry_date))
-        .filter(JournalEntry.athlete_id.in_(athlete_ids))
-        .group_by(JournalEntry.athlete_id)
-        .all()
-    )
-    last_by_id = {aid: d for aid, d in last_journal_rows}
-
-    obj_q = (
-        db.session.query(
-            Objective.athlete_id.label('aid'),
-            literal('obj').label('kind'),
-            func.count(Objective.id).label('cnt'),
-        )
-        .filter(Objective.athlete_id.in_(athlete_ids))
-        .group_by(Objective.athlete_id)
-    )
-    prog_q = (
-        db.session.query(
-            Program.athlete_id.label('aid'),
-            literal('prog').label('kind'),
-            func.count(Program.id).label('cnt'),
-        )
-        .filter(Program.athlete_id.in_(athlete_ids))
-        .group_by(Program.athlete_id)
-    )
-    count_rows = db.session.execute(union_all(obj_q, prog_q)).all()
-    obj_by_id = {}
-    prog_by_id = {}
-    for aid, kind, cnt in count_rows:
-        if kind == 'obj':
-            obj_by_id[aid] = int(cnt)
-        else:
-            prog_by_id[aid] = int(cnt)
-
-    out = []
-    for athlete in athletes:
-        last = last_by_id.get(athlete.id)
-        out.append({
-            'athlete': athlete.to_dict(),
-            'last_journal_date': last.isoformat() if last else None,
-            'objectives_count': obj_by_id.get(athlete.id, 0),
-            'programs_count': prog_by_id.get(athlete.id, 0),
-        })
-    return out
-
-
-def _athlete_summary(athlete):
-    """Compat mono-athlète (évite N+1 si appelé en boucle — préférer batch)."""
-    return _athlete_summary_batch([athlete])[0]
-
-
-def _enforce_coach_quota_or_trim(coach, prefer_keep_ids=None):
-    limit = coach.athlete_limit()
-    if limit is None:
-        return []
-    athletes = (
-        _coach_team_query(coach.id)
-        .filter(User.is_demo.isnot(True))
-        .order_by(User.coach_associated_at.desc(), User.id.desc())
-        .all()
-    )
-    if len(athletes) <= limit:
-        return []
-    if prefer_keep_ids is not None:
-        keep = set(int(x) for x in prefer_keep_ids)
-        kept_ids = set()
-        for a in athletes:
-            if a.id in keep and len(kept_ids) < limit:
-                kept_ids.add(a.id)
-        for a in athletes:
-            if len(kept_ids) >= limit:
-                break
-            if a.id not in kept_ids:
-                kept_ids.add(a.id)
-        removed = []
-        for a in athletes:
-            if a.id not in kept_ids:
-                _snapshot_athlete_content_to_coach_library(coach.id, a)
-                _link_athlete_to_coach(a, None)
-                removed.append(a.id)
-        return removed
-    removed = []
-    for a in athletes[limit:]:
-        _snapshot_athlete_content_to_coach_library(coach.id, a)
-        _link_athlete_to_coach(a, None)
-        removed.append(a.id)
-    return removed
-
-
-
 def _clone_program(source, *, athlete_id, coach_id, name, is_template=False):
     """Deep-copy sessions/exercises. Ne commit pas."""
     new_program = Program(
@@ -1063,7 +1046,6 @@ def _clone_program(source, *, athlete_id, coach_id, name, is_template=False):
 
 
 def _copy_meal_entries_with_equivalents(source_meals, target_plan_id):
-    """Copie les entrées + équivalents vers un plan cible (déjà flushé)."""
     for meal in source_meals:
         new_entry = MealEntry(
             meal_plan_id=target_plan_id, food_id=meal.food_id, meal_number=meal.meal_number,
@@ -1079,29 +1061,11 @@ def _copy_meal_entries_with_equivalents(source_meals, target_plan_id):
             ))
 
 
-def _clone_meal_plan(source, *, athlete_id, coach_id, name, is_template=False):
-    """Deep-copy meals + times/labels + équivalents. Ne commit pas."""
-    new_plan = MealPlan(
-        name=(name or source.name).strip()[:128],
-        athlete_id=athlete_id,
-        coach_id=coach_id,
-        is_active=False,
-        is_template=bool(is_template),
-        meal_count=source.meal_count,
-        **{f'meal_time_{i}': getattr(source, f'meal_time_{i}') for i in range(1, 7)},
-        **{f'meal_label_{i}': getattr(source, f'meal_label_{i}') for i in range(1, 7)},
-    )
-    db.session.add(new_plan)
-    db.session.flush()
-    _copy_meal_entries_with_equivalents(source.meals, new_plan.id)
-    return new_plan
-
-
 def _set_meal_entry_equivalents(entry, items):
-    """Remplace les équivalents d'une entrée. `items` = [{food_id, quantity}, ...]."""
     try:
         MealEntryEquivalent.query.filter_by(meal_entry_id=entry.id).delete()
     except Exception:
+        # Table absente (ancien schéma) — crée-la puis réessaie
         db.session.rollback()
         try:
             db.create_all()
@@ -1135,6 +1099,24 @@ def _set_meal_entry_equivalents(entry, items):
         ))
     db.session.flush()
     return entry
+
+
+def _clone_meal_plan(source, *, athlete_id, coach_id, name, is_template=False):
+    """Deep-copy meals + times/labels + équivalents. Ne commit pas."""
+    new_plan = MealPlan(
+        name=(name or source.name).strip()[:128],
+        athlete_id=athlete_id,
+        coach_id=coach_id,
+        is_active=False,
+        is_template=bool(is_template),
+        meal_count=source.meal_count,
+        **{f'meal_time_{i}': getattr(source, f'meal_time_{i}') for i in range(1, 7)},
+        **{f'meal_label_{i}': getattr(source, f'meal_label_{i}') for i in range(1, 7)},
+    )
+    db.session.add(new_plan)
+    db.session.flush()
+    _copy_meal_entries_with_equivalents(source.meals, new_plan.id)
+    return new_plan
 
 
 def _library_version_name(base_name, athlete, day):
@@ -1211,6 +1193,7 @@ def _dedupe_library_rows(rows):
 
 
 def _replace_program_template_from_source(target, source):
+    """Remplace séances/exercices du template par ceux du programme live."""
     for sess in list(target.sessions):
         db.session.delete(sess)
     db.session.flush()
@@ -1232,6 +1215,7 @@ def _replace_program_template_from_source(target, source):
 
 
 def _replace_meal_plan_template_from_source(target, source):
+    """Remplace repas + horaires du template par ceux du plan live."""
     for meal in list(target.meals):
         db.session.delete(meal)
     target.meal_count = source.meal_count
@@ -1239,20 +1223,7 @@ def _replace_meal_plan_template_from_source(target, source):
         setattr(target, f'meal_time_{i}', getattr(source, f'meal_time_{i}'))
         setattr(target, f'meal_label_{i}', getattr(source, f'meal_label_{i}'))
     db.session.flush()
-    for meal in source.meals:
-        new_entry = MealEntry(
-            meal_plan_id=target.id, food_id=meal.food_id, meal_number=meal.meal_number,
-            quantity=meal.quantity, position=meal.position,
-        )
-        db.session.add(new_entry)
-        db.session.flush()
-        for eq in (meal.equivalents or []):
-            db.session.add(MealEntryEquivalent(
-                meal_entry_id=new_entry.id,
-                food_id=eq.food_id,
-                quantity=eq.quantity,
-            ))
-
+    _copy_meal_entries_with_equivalents(source.meals, target.id)
 
 def _sync_program_to_coach_library(program, *, actor=None, force=False):
     """Upsert 1 template / source / jour — uniquement si le contenu a changé. Ne commit pas."""
@@ -1430,6 +1401,191 @@ def _can_access_meal_plan(plan, user=None):
     return _can_manage_athlete(plan.athlete_id, user)
 
 
+def _purge_user_data(user_id):
+    # Les athlètes de démo du compte n'ont aucune raison de survivre à leur coach.
+    for demo in User.query.filter_by(role='athlete', coach_id=user_id, is_demo=True).all():
+        _purge_user_data(demo.id)
+        db.session.delete(demo)
+
+    CoachingInvitation.query.filter(
+        (CoachingInvitation.coach_id == user_id) | (CoachingInvitation.athlete_id == user_id)
+    ).delete(synchronize_session=False)
+    CoachAthletePrivateNote.query.filter(
+        (CoachAthletePrivateNote.coach_id == user_id) | (CoachAthletePrivateNote.athlete_id == user_id)
+    ).delete(synchronize_session=False)
+    User.query.filter_by(coach_id=user_id).update(
+        {'coach_id': None, 'coach_associated_at': None}, synchronize_session=False,
+    )
+
+    programs = Program.query.filter_by(athlete_id=user_id).all()
+    for program in programs:
+        session_ids = [s.id for s in program.sessions]
+        if session_ids:
+            PerformanceEntry.query.filter(
+                PerformanceEntry.program_session_id.in_(session_ids)
+            ).update({PerformanceEntry.program_session_id: None}, synchronize_session=False)
+        db.session.delete(program)
+
+    # Bibliothèque templates du coach : supprimer (pas seulement nuller coach_id)
+    for tmpl in Program.query.filter_by(coach_id=user_id, is_template=True).all():
+        db.session.delete(tmpl)
+    Program.query.filter_by(coach_id=user_id).update({'coach_id': None}, synchronize_session=False)
+
+    plan_ids = [p.id for p in MealPlan.query.filter_by(athlete_id=user_id).all()]
+    if plan_ids:
+        entry_ids = [e.id for e in MealEntry.query.filter(MealEntry.meal_plan_id.in_(plan_ids)).all()]
+        if entry_ids:
+            MealEntryEquivalent.query.filter(
+                MealEntryEquivalent.meal_entry_id.in_(entry_ids)
+            ).delete(synchronize_session=False)
+        MealEntry.query.filter(MealEntry.meal_plan_id.in_(plan_ids)).delete(synchronize_session=False)
+    MealPlan.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
+    for tmpl in MealPlan.query.filter_by(coach_id=user_id, is_template=True).all():
+        tmpl_entry_ids = [e.id for e in MealEntry.query.filter_by(meal_plan_id=tmpl.id).all()]
+        if tmpl_entry_ids:
+            MealEntryEquivalent.query.filter(
+                MealEntryEquivalent.meal_entry_id.in_(tmpl_entry_ids)
+            ).delete(synchronize_session=False)
+            MealEntry.query.filter_by(meal_plan_id=tmpl.id).delete(synchronize_session=False)
+        db.session.delete(tmpl)
+    MealPlan.query.filter_by(coach_id=user_id).update({'coach_id': None}, synchronize_session=False)
+
+    MobileWeeklyBilanMarking.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
+    try:
+        WeeklyBilanMarking.query.filter(
+            (WeeklyBilanMarking.coach_id == user_id) | (WeeklyBilanMarking.athlete_id == user_id)
+        ).delete(synchronize_session=False)
+    except Exception:
+        pass
+    try:
+        SubscriptionPayment.query.filter(
+            (SubscriptionPayment.user_id == user_id) | (SubscriptionPayment.resolved_by_id == user_id)
+        ).delete(synchronize_session=False)
+    except Exception:
+        pass
+    try:
+        SecurityEvent.query.filter_by(user_id=user_id).update(
+            {'user_id': None}, synchronize_session=False,
+        )
+        SecurityEvent.query.filter_by(reviewed_by_id=user_id).update(
+            {'reviewed_by_id': None}, synchronize_session=False,
+        )
+    except Exception:
+        pass
+    JournalEntry.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
+    PerformanceEntry.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
+    Objective.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
+    BankChangeRequest.query.filter(
+        (BankChangeRequest.requester_id == user_id) | (BankChangeRequest.reviewed_by_id == user_id)
+    ).delete(synchronize_session=False)
+    Exercise.query.filter_by(owner_id=user_id).delete(synchronize_session=False)
+
+    owned_food_ids = [f.id for f in Food.query.filter_by(owner_id=user_id).all()]
+    if owned_food_ids:
+        MealEntryEquivalent.query.filter(
+            MealEntryEquivalent.food_id.in_(owned_food_ids)
+        ).delete(synchronize_session=False)
+        MealEntry.query.filter(MealEntry.food_id.in_(owned_food_ids)).delete(synchronize_session=False)
+        Food.query.filter(Food.id.in_(owned_food_ids)).delete(synchronize_session=False)
+
+
+def _athlete_summary_batch(athletes):
+    """Résumé dashboard coach : 2 requêtes agrégées (+ la liste athlètes = ≤3)."""
+    from sqlalchemy import func, literal, union_all
+
+    if not athletes:
+        return []
+    athlete_ids = [a.id for a in athletes]
+
+    last_journal_rows = (
+        db.session.query(JournalEntry.athlete_id, func.max(JournalEntry.entry_date))
+        .filter(JournalEntry.athlete_id.in_(athlete_ids))
+        .group_by(JournalEntry.athlete_id)
+        .all()
+    )
+    last_by_id = {aid: d for aid, d in last_journal_rows}
+
+    obj_q = (
+        db.session.query(
+            Objective.athlete_id.label('aid'),
+            literal('obj').label('kind'),
+            func.count(Objective.id).label('cnt'),
+        )
+        .filter(Objective.athlete_id.in_(athlete_ids))
+        .group_by(Objective.athlete_id)
+    )
+    prog_q = (
+        db.session.query(
+            Program.athlete_id.label('aid'),
+            literal('prog').label('kind'),
+            func.count(Program.id).label('cnt'),
+        )
+        .filter(Program.athlete_id.in_(athlete_ids))
+        .group_by(Program.athlete_id)
+    )
+    count_rows = db.session.execute(union_all(obj_q, prog_q)).all()
+    obj_by_id = {}
+    prog_by_id = {}
+    for aid, kind, cnt in count_rows:
+        if kind == 'obj':
+            obj_by_id[aid] = int(cnt)
+        else:
+            prog_by_id[aid] = int(cnt)
+
+    out = []
+    for athlete in athletes:
+        last = last_by_id.get(athlete.id)
+        out.append({
+            'athlete': athlete.to_dict(),
+            'last_journal_date': last.isoformat() if last else None,
+            'objectives_count': obj_by_id.get(athlete.id, 0),
+            'programs_count': prog_by_id.get(athlete.id, 0),
+        })
+    return out
+
+
+def _athlete_summary(athlete):
+    """Compat mono-athlète (évite N+1 si appelé en boucle — préférer batch)."""
+    return _athlete_summary_batch([athlete])[0]
+
+
+def _enforce_coach_quota_or_trim(coach, prefer_keep_ids=None):
+    limit = coach.athlete_limit()
+    if limit is None:
+        return []
+    athletes = (
+        _coach_team_query(coach.id)
+        .filter(User.is_demo.isnot(True))
+        .order_by(User.coach_associated_at.desc(), User.id.desc())
+        .all()
+    )
+    if len(athletes) <= limit:
+        return []
+    if prefer_keep_ids is not None:
+        keep = set(int(x) for x in prefer_keep_ids)
+        kept_ids = set()
+        for a in athletes:
+            if a.id in keep and len(kept_ids) < limit:
+                kept_ids.add(a.id)
+        for a in athletes:
+            if len(kept_ids) >= limit:
+                break
+            if a.id not in kept_ids:
+                kept_ids.add(a.id)
+        removed = []
+        for a in athletes:
+            if a.id not in kept_ids:
+                _snapshot_athlete_content_to_coach_library(coach.id, a)
+                _link_athlete_to_coach(a, None)
+                removed.append(a.id)
+        return removed
+    removed = []
+    for a in athletes[limit:]:
+        _snapshot_athlete_content_to_coach_library(coach.id, a)
+        _link_athlete_to_coach(a, None)
+        removed.append(a.id)
+    return removed
+
 
 # ---------------------------------------------------------------- AUTH -----
 
@@ -1492,6 +1648,13 @@ def login():
         )
         return jsonify({'error': 'Identifiants incorrects'}), 401
 
+    if not user.is_demo and not user.email_confirmed_at:
+        return jsonify({
+            'error': 'Confirme ton adresse email pour te connecter. Vérifie ta boîte de réception.',
+            'code': 'EMAIL_NOT_CONFIRMED',
+            'email': user.email or user.username,
+        }), 403
+
     token = generate_token(user)
     return jsonify({'token': token, 'user': user.to_dict()})
 
@@ -1539,6 +1702,14 @@ def register():
         return jsonify({'error': 'Cette adresse email est déjà utilisée'}), 409
     if not display_name:
         display_name = email.split('@')[0]
+
+    from app.mail import resend_configured
+    if not resend_configured():
+        return jsonify({
+            'error': 'Inscription temporairement indisponible (email). Réessaie plus tard.',
+            'code': 'EMAIL_SERVICE_DOWN',
+        }), 503
+
     user = User(
         username=email,
         email=email,
@@ -1546,17 +1717,93 @@ def register():
         display_name=display_name,
         subscription_tier=0,
         independent_module=False,
+        email_confirmed_at=None,
+        program_ai_credits=1 if role == 'athlete' else 0,
+        meal_ai_credits=1 if role == 'athlete' else 0,
     )
     user.set_password(password)
     db.session.add(user)
     db.session.commit()
     if role == 'coach':
-        # Synchrone à l'inscription : le coach voit Alex Démo dès le 1er dashboard.
-        # Background : le seed sync faisait planter gunicorn à l'inscription.
         _ensure_demo_athlete_safe(user)
+
+    try:
+        _send_auth_email(user, purpose='email_confirm')
+    except ValueError as exc:
+        log_security_event(
+            'email_send_failed',
+            severity='warning',
+            detail={'purpose': 'email_confirm', 'error': str(exc)[:200]},
+            user_id=user.id,
+        )
+        # Compte créé : on demande de renvoyer plutôt que d’échouer totalement
+        return jsonify({
+            'needs_confirmation': True,
+            'email': email,
+            'message': (
+                'Compte créé, mais l’email de confirmation n’a pas pu partir. '
+                'Utilise « Renvoyer l’email » depuis l’écran de connexion.'
+            ),
+            'warning': str(exc),
+        }), 201
+
     hit('register')
-    token = generate_token(user)
-    return jsonify({'token': token, 'user': user.to_dict()}), 201
+    return jsonify({
+        'needs_confirmation': True,
+        'email': email,
+        'message': 'Compte créé. Vérifie ta boîte mail pour confirmer ton adresse, puis connecte-toi.',
+    }), 201
+
+
+@api_bp.post('/auth/resend-confirmation')
+def resend_confirmation():
+    if rate_limited('register', limit=REGISTER_LIMIT, window_sec=REGISTER_WINDOW_SEC):
+        return jsonify({'error': 'Trop de demandes. Réessaie dans quelques minutes.'}), 429
+    data = request.get_json(silent=True) or {}
+    email = _normalize_email(data.get('email') or data.get('username'))
+    # Réponse neutre pour ne pas révéler si l’email existe
+    ok_payload = {
+        'ok': True,
+        'message': 'Si un compte existe avec cette adresse, un email de confirmation vient d’être envoyé.',
+    }
+    if not email or not _is_valid_email(email):
+        return jsonify(ok_payload)
+    user = User.query.filter(
+        db.or_(db.func.lower(User.email) == email, db.func.lower(User.username) == email)
+    ).first()
+    if user and not user.email_confirmed_at and not user.is_demo:
+        try:
+            _send_auth_email(user, purpose='email_confirm')
+        except ValueError:
+            pass
+    return jsonify(ok_payload)
+
+
+@api_bp.get('/auth/confirm-email')
+def confirm_email():
+    from app.email_auth import parse_email_token
+    token = (request.args.get('token') or '').strip()
+    if not token:
+        return _auth_result_page('Lien invalide', 'Ce lien de confirmation est incomplet.', ok=False)
+    try:
+        user_id = parse_email_token(token, 'email_confirm')
+    except Exception:
+        return _auth_result_page(
+            'Lien expiré',
+            'Ce lien n’est plus valide. Reconnecte-toi et demande un nouvel email de confirmation.',
+            ok=False,
+        )
+    user = User.query.get(user_id)
+    if not user:
+        return _auth_result_page('Compte introuvable', 'Aucun compte associé à ce lien.', ok=False)
+    if not user.email_confirmed_at:
+        user.email_confirmed_at = datetime.utcnow()
+        db.session.commit()
+    return _auth_result_page(
+        'Email confirmé',
+        'Ton adresse est validée. Tu peux ouvrir Farmness et te connecter.',
+        ok=True,
+    )
 
 
 @api_bp.post('/auth/forgot-password')
@@ -1659,6 +1906,9 @@ def reset_password():
     if not user or user.is_demo:
         return fail('Compte introuvable', 404)
     user.set_password(password)
+    # Confirmer l’email au passage si reset réussi (preuve de possession)
+    if not user.email_confirmed_at:
+        user.email_confirmed_at = datetime.utcnow()
     db.session.commit()
     if wants_html and not request.is_json:
         return _auth_result_page(
@@ -1673,6 +1923,31 @@ def reset_password():
 @login_required
 def me():
     return jsonify(request.current_user.to_dict())
+
+
+@api_bp.delete('/auth/me')
+@login_required
+def delete_my_account():
+    """Suppression définitive du compte connecté (Guideline App Store 5.1.1(v))."""
+    from app.avatar_media import delete_avatar_file
+
+    user = request.current_user
+    user_id = user.id
+    avatar = user.avatar_url
+    logo = user.logo_url
+    try:
+        _purge_user_data(user_id)
+        db.session.delete(user)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.exception('account/user delete failed')
+        return jsonify({'error': 'Suppression impossible pour le moment. Réessaie.'}), 500
+    if avatar:
+        delete_avatar_file(avatar)
+    if logo:
+        delete_avatar_file(logo)
+    return jsonify({'ok': True, 'message': 'Compte supprimé définitivement.'})
 
 
 @api_bp.post('/auth/me/avatar')
@@ -1783,6 +2058,8 @@ def dashboard():
         limit = user.athlete_limit() if user.role == 'coach' else None
         quota_count = sum(1 for a in athletes if not a.is_demo)
         over_quota = bool(user.role == 'coach' and limit is not None and quota_count > limit)
+        # True une fois le seed (ou l’abandon) fait : le mobile n’attend plus l’athlète démo.
+        demo_seeded = bool(getattr(user, 'demo_seeded_at', None)) if user.role == 'coach' else True
         return jsonify({
             'role': user.role,
             'athletes': summary,
@@ -1791,6 +2068,7 @@ def dashboard():
             'athlete_count': len(athletes),
             'quota_count': quota_count,
             'over_quota': over_quota,
+            'demo_seeded': demo_seeded,
         })
 
     program = (
@@ -1860,7 +2138,8 @@ def dashboard():
     return jsonify({
         'role': 'athlete',
         'today': today.isoformat(),
-        'program': program.to_dict() if program else None,
+        # with_sessions=True : le mobile précharge le détail (vue sans spinner).
+        'program': program.to_dict(with_sessions=True) if program else None,
         'today_session': today_session.to_dict() if today_session else None,
         'week_sessions': week_sessions,
         'objectives': [o.to_dict() for o in objectives],
@@ -1983,89 +2262,6 @@ def unlink_athlete(athlete_id):
         ).update({'status': 'refused'}, synchronize_session=False)
     db.session.commit()
     return jsonify({'ok': True})
-
-
-@api_bp.get('/coach/library/programs')
-@coach_required
-def list_coach_program_library():
-    user = request.current_user
-    # Backfill is expensive: only on demand (?backfill=1) or empty library
-    want_backfill = str(request.args.get('backfill') or '').lower() in ('1', 'true', 'yes')
-    q_check = Program.query.filter_by(is_template=True)
-    if user.role == 'coach':
-        q_check = q_check.filter_by(coach_id=user.id)
-    if want_backfill or q_check.limit(1).first() is None:
-        _backfill_coach_library(user)
-    q = Program.query.filter_by(is_template=True)
-    if user.role == 'coach':
-        q = q.filter_by(coach_id=user.id)
-    programs = q.order_by(Program.created_at.desc()).all()
-    return jsonify([p.to_dict(with_sessions=False) for p in programs])
-
-
-@api_bp.post('/coach/library/programs/<int:program_id>/assign')
-@coach_required
-def assign_library_program(program_id):
-    source = Program.query.get_or_404(program_id)
-    if not source.is_template or not _can_access_program(source):
-        return jsonify({'error': 'Modèle introuvable'}), 404
-    data = request.get_json(silent=True) or {}
-    athlete_id = data.get('athlete_id')
-    if not athlete_id:
-        return jsonify({'error': 'athlete_id requis'}), 400
-    athlete_id = int(athlete_id)
-    if not _can_manage_athlete(athlete_id):
-        return _deny_manage()
-    name = (data.get('name') or source.name).strip()
-    new_program = _clone_program(
-        source, athlete_id=athlete_id, coach_id=_coach_id_for_create(athlete_id),
-        name=name, is_template=False,
-    )
-    db.session.flush()
-    _sync_program_to_coach_library(new_program)
-    db.session.commit()
-    return jsonify(new_program.to_dict(with_sessions=True)), 201
-
-
-@api_bp.get('/coach/library/meal-plans')
-@coach_required
-def list_coach_meal_plan_library():
-    user = request.current_user
-    want_backfill = str(request.args.get('backfill') or '').lower() in ('1', 'true', 'yes')
-    q_check = MealPlan.query.filter_by(is_template=True)
-    if user.role == 'coach':
-        q_check = q_check.filter_by(coach_id=user.id)
-    if want_backfill or q_check.limit(1).first() is None:
-        _backfill_coach_library(user)
-    q = MealPlan.query.filter_by(is_template=True)
-    if user.role == 'coach':
-        q = q.filter_by(coach_id=user.id)
-    plans = q.order_by(MealPlan.created_at.desc()).all()
-    return jsonify([p.to_dict(with_meals=False) for p in plans])
-
-
-@api_bp.post('/coach/library/meal-plans/<int:plan_id>/assign')
-@coach_required
-def assign_library_meal_plan(plan_id):
-    source = MealPlan.query.get_or_404(plan_id)
-    if not source.is_template or not _can_access_meal_plan(source):
-        return jsonify({'error': 'Modèle introuvable'}), 404
-    data = request.get_json(silent=True) or {}
-    athlete_id = data.get('athlete_id')
-    if not athlete_id:
-        return jsonify({'error': 'athlete_id requis'}), 400
-    athlete_id = int(athlete_id)
-    if not _can_manage_athlete(athlete_id):
-        return _deny_manage()
-    name = (data.get('name') or source.name).strip()
-    new_plan = _clone_meal_plan(
-        source, athlete_id=athlete_id, coach_id=_coach_id_for_create(athlete_id),
-        name=name, is_template=False,
-    )
-    db.session.flush()
-    _sync_meal_plan_to_coach_library(new_plan)
-    db.session.commit()
-    return jsonify(new_plan.to_dict()), 201
 
 
 @api_bp.post('/coach/quota/resolve')
@@ -2252,10 +2448,10 @@ def create_user():
             return jsonify({'error': 'meal_ai_credits doit être un entier'}), 400
         if meal_credits < 0 or meal_credits > 100:
             return jsonify({'error': 'meal_ai_credits doit être entre 0 et 100'}), 400
-
     user = User(
         username=username, email=email, role=role, display_name=display_name,
         subscription_tier=subscription_tier if role == 'coach' else 0,
+        email_confirmed_at=datetime.utcnow(),
         program_ai_credits=ai_credits,
         meal_ai_credits=meal_credits,
     )
@@ -2305,7 +2501,7 @@ def update_user(user_id):
                 from app.billing import record_admin_manual_change
                 record_admin_manual_change(
                     user, 'coach_tier', tier, admin,
-                    note=f'Passage manuel N{prev} -> N{tier}',
+                    note=f'Passage manuel N{prev} → N{tier}',
                 )
             except Exception:
                 pass
@@ -2322,7 +2518,7 @@ def update_user(user_id):
                     'athlete_independent' if next_val else 'athlete_free',
                     None,
                     admin,
-                    note='Activation manuelle Independant' if next_val else 'Desactivation manuelle Independant',
+                    note='Activation manuelle Indépendant' if next_val else 'Désactivation manuelle Indépendant',
                 )
             except Exception:
                 pass
@@ -2333,6 +2529,8 @@ def update_user(user_id):
             return jsonify({'error': 'program_ai_credits doit être un entier'}), 400
         if credits < 0 or credits > 100:
             return jsonify({'error': 'program_ai_credits doit être entre 0 et 100'}), 400
+        # Pas de record_admin_manual_change ici : ce log « athlete_free » polluait
+        # la facturation et pouvait faire échouer le commit (charset / contrainte).
         user.program_ai_credits = credits
     if user.role == 'athlete' and 'meal_ai_credits' in data:
         try:
@@ -2345,7 +2543,6 @@ def update_user(user_id):
     if user.role == 'athlete' and 'coach_id' in data:
         coach_id = data.get('coach_id')
         if coach_id in (None, '', 0, 'null'):
-            _snapshot_athlete_content_to_coach_library(user.coach_id, user)
             _link_athlete_to_coach(user, None)
         else:
             coach = User.query.filter_by(id=int(coach_id), role='coach').first()
@@ -2538,7 +2735,7 @@ def delete_program(program_id):
         return _deny_manage()
     athlete_id = program.athlete_id
     was_active = bool(program.is_active)
-    was_template = bool(getattr(program, 'is_template', False))
+    was_template = bool(program.is_template)
     db.session.delete(program)
     db.session.flush()
     if was_active and athlete_id and not was_template:
@@ -2575,8 +2772,8 @@ def activate_program(program_id):
     """Mark a program as the athlete's current one (shown on home)."""
     program = Program.query.get_or_404(program_id)
     user = request.current_user
-    if getattr(program, 'is_template', False) or not program.athlete_id:
-        return jsonify({'error': "Impossible d'activer un modèle bibliothèque"}), 400
+    if program.is_template or not program.athlete_id:
+        return jsonify({'error': 'Impossible d’activer un modèle bibliothèque'}), 400
     if not _can_manage_athlete(program.athlete_id, user):
         return _deny_manage(program.athlete_id)
     Program.query.filter_by(athlete_id=program.athlete_id, is_active=True, is_template=False).update(
@@ -2598,29 +2795,69 @@ def duplicate_program(program_id):
     as_template = bool(data.get('as_template'))
     user = request.current_user
 
-    if as_template or (getattr(source, 'is_template', False) and data.get('athlete_id') is None and user.role == 'coach'):
+    if as_template or (source.is_template and data.get('athlete_id') is None and user.role == 'coach'):
         if user.role not in ('coach', 'admin'):
             return jsonify({'error': 'Réservé au coach'}), 403
         coach_id = user.id if user.role == 'coach' else (source.coach_id or user.id)
         new_program = _clone_program(
             source, athlete_id=None, coach_id=coach_id, name=name, is_template=True,
         )
-        new_program.library_source_id = source.library_source_id or source.id
-        new_program.library_day = date.today()
         db.session.commit()
         return jsonify(new_program.to_dict(with_sessions=True)), 201
 
     athlete_id = data.get('athlete_id') or source.athlete_id
-    if not athlete_id:
+    if athlete_id is None:
         return jsonify({'error': 'athlete_id requis'}), 400
     athlete_id = int(athlete_id)
     if not _can_manage_athlete(athlete_id):
         return _deny_manage()
+
     new_program = _clone_program(
         source, athlete_id=athlete_id, coach_id=_coach_id_for_create(athlete_id),
         name=name, is_template=False,
     )
     db.session.flush()
+    _sync_program_to_coach_library(new_program)
+    db.session.commit()
+    return jsonify(new_program.to_dict(with_sessions=True)), 201
+
+
+@api_bp.get('/coach/library/programs')
+@coach_required
+def list_coach_program_library():
+    user = request.current_user
+    _backfill_coach_library(user)
+    q = Program.query.filter_by(is_template=True)
+    if user.role == 'coach':
+        q = q.filter_by(coach_id=user.id)
+    programs = q.order_by(Program.created_at.desc()).all()
+    return jsonify([p.to_dict(with_sessions=False) for p in programs])
+
+
+@api_bp.post('/coach/library/programs/<int:program_id>/assign')
+@coach_required
+def assign_library_program(program_id):
+    source = Program.query.get_or_404(program_id)
+    if not source.is_template or not _can_access_program(source):
+        return jsonify({'error': 'Modèle introuvable'}), 404
+    data = request.get_json(silent=True) or {}
+    athlete_id = data.get('athlete_id')
+    if not athlete_id:
+        return jsonify({'error': 'athlete_id requis'}), 400
+    athlete_id = int(athlete_id)
+    if not _can_manage_athlete(athlete_id):
+        return _deny_manage()
+    name = (data.get('name') or source.name).strip()
+    new_program = _clone_program(
+        source, athlete_id=athlete_id, coach_id=_coach_id_for_create(athlete_id),
+        name=name, is_template=False,
+    )
+    db.session.flush()
+    # Assign = copie active chez l’athlète (remplace le programme courant).
+    Program.query.filter_by(athlete_id=athlete_id, is_active=True, is_template=False).update(
+        {'is_active': False}, synchronize_session=False,
+    )
+    new_program.is_active = True
     _sync_program_to_coach_library(new_program)
     db.session.commit()
     return jsonify(new_program.to_dict(with_sessions=True)), 201
@@ -2646,6 +2883,8 @@ def create_session(program_id):
         session_name=data.get('session_name') or f'Séance jour {day_of_week + 1}'
     )
     db.session.add(session_obj)
+    db.session.flush()
+    _sync_program_to_coach_library(program)
     db.session.commit()
     return jsonify(session_obj.to_dict()), 201
 
@@ -2658,6 +2897,8 @@ def delete_session(session_id):
     if not _can_access_program(program):
         return _deny_manage()
     db.session.delete(session_obj)
+    db.session.flush()
+    _sync_program_to_coach_library(program)
     db.session.commit()
     return jsonify({'ok': True})
 
@@ -2698,6 +2939,7 @@ def rename_session(session_id):
         session_obj.session_name = data['session_name']
     if 'day_of_week' in data:
         session_obj.day_of_week = data['day_of_week']
+    _sync_program_to_coach_library(program)
     db.session.commit()
     return jsonify(session_obj.to_dict())
 
@@ -2730,6 +2972,8 @@ def add_exercise_entry(session_id):
         main_series=data.get('main_series'),
     )
     db.session.add(entry)
+    db.session.flush()
+    _sync_program_to_coach_library(program)
     db.session.commit()
     return jsonify(entry.to_dict()), 201
 
@@ -2743,10 +2987,18 @@ def update_exercise_entry(entry_id):
     if not _can_access_program(program):
         return _deny_manage()
     data = request.get_json(silent=True) or {}
+    old_name = (entry.name or '').strip()
     for field in ('name', 'sets', 'reps', 'rest', 'rir', 'intensification', 'muscle', 'remark',
                   'series_description', 'main_series', 'position'):
         if field in data:
             setattr(entry, field, data[field])
+    # Renommer dans le programme : garder l’historique perfs de cet athlète
+    new_name = (entry.name or '').strip()
+    if 'name' in data and program.athlete_id and old_name and new_name and old_name != new_name:
+        PerformanceEntry.query.filter_by(
+            athlete_id=program.athlete_id, exercise=old_name,
+        ).update({'exercise': new_name}, synchronize_session=False)
+    _sync_program_to_coach_library(program)
     db.session.commit()
     return jsonify(entry.to_dict())
 
@@ -2760,6 +3012,8 @@ def delete_exercise_entry(entry_id):
     if not _can_access_program(program):
         return _deny_manage()
     db.session.delete(entry)
+    db.session.flush()
+    _sync_program_to_coach_library(program)
     db.session.commit()
     return jsonify({'ok': True})
 
@@ -2880,7 +3134,7 @@ def _spend_athlete_import_credit(user, meta):
 @login_required
 def create_program_import():
     """Upload Excel/CSV/PDF/images → job + détection onglets/pages."""
-    from app.program_import import create_upload_job, public_job_view, save_job
+    from app.program_import import create_upload_job, public_job_view
     user = request.current_user
     if user.role not in ('coach', 'admin', 'athlete'):
         return jsonify({'error': 'Accès refusé'}), 403
@@ -2894,6 +3148,7 @@ def create_program_import():
     if not items:
         return jsonify({'error': 'Fichier requis (Excel, CSV, PDF ou image)'}), 400
     try:
+        from app.program_import import save_job
         meta = create_upload_job(coach_id=user.id, files=items)
         meta['owner_role'] = user.role
         save_job(meta)
@@ -3042,9 +3297,9 @@ def resolve_program_import(job_id):
                 return jsonify({'error': f'name requis pour créer {key}'}), 400
             item['resolution'] = {
                 'action': 'create',
+                'exercise_id': None,
                 'name': name,
                 'muscle_group': muscle,
-                'exercise_id': None,
             }
         else:
             return jsonify({'error': f'action invalide pour {key} (match|create)'}), 400
@@ -3132,7 +3387,7 @@ def commit_program_import(job_id):
                 )
                 db.session.add(ex)
                 db.session.flush()
-                _queue_promote_to_common('exercise', ex, user)
+                _queue_promote_to_common('exercise', ex, user, share_youtube=False)
                 created_exercises.append(ex.to_dict())
             name_map[src] = {'name': ex.name, 'muscle': ex.muscle_group}
 
@@ -3198,26 +3453,13 @@ def commit_program_import(job_id):
 
 # ---------------------------------------------------- MEAL PLAN IMPORT (AI) -
 
-def _find_import_food_candidates(
-    name: str,
-    *,
-    brand=None,
-    owner_id=None,
-    limit=5,
-    personal_foods=None,
-):
+def _find_import_food_candidates(name: str, *, brand=None, owner_id=None, limit=5):
     """Commun + perso owner, triés par score."""
     common = _find_similar_bank_items('food', name, brand=brand, limit=limit)
     results = list(common)
     seen = {r['id'] for r in results}
-    personal = personal_foods
-    if personal is None and owner_id is not None:
-        personal = (
-            Food.query.filter(Food.owner_id == int(owner_id))
-            .limit(1500)
-            .all()
-        )
-    if personal:
+    if owner_id is not None:
+        personal = Food.query.filter(Food.owner_id == int(owner_id)).all()
         scored = []
         for food in personal:
             score = _bank_name_similarity(name, _public_name_from_personal(food.name))
@@ -3239,13 +3481,6 @@ def _find_import_food_candidates(
 
 
 def _enrich_meal_match_items(match_items: list, owner_id: int) -> list:
-    personal = []
-    if owner_id is not None:
-        personal = (
-            Food.query.filter(Food.owner_id == int(owner_id))
-            .limit(1500)
-            .all()
-        )
     for item in match_items:
         if item.get('resolution'):
             continue
@@ -3254,7 +3489,6 @@ def _enrich_meal_match_items(match_items: list, owner_id: int) -> list:
             brand=item.get('brand'),
             owner_id=owner_id,
             limit=5,
-            personal_foods=personal,
         )
         item['candidates'] = cands
         suggested = None
@@ -3521,7 +3755,7 @@ def commit_meal_import(job_id):
             }), 403
     owner_id = user.id if user.role in ('coach', 'athlete') else int(meta['coach_id'])
 
-    food_map = {}
+    food_map = {}  # source_name → food_id
     created_foods = []
     for item in match_items:
         res = item['resolution']
@@ -3660,6 +3894,7 @@ def create_exercise_bank():
         return jsonify({'error': str(exc)}), 400
     animation_slug = (data.get('animation_slug') or '').strip() or None
     custom_gif_url = (data.get('custom_gif_url') or '').strip() or None
+    # Marque / photo catalogue : réservé Superadmin
     # Marque / photo : admin (commune ou perso) ou créateur d'un exo perso
     machine_brand = None
     machine_image_key = None
@@ -3687,13 +3922,14 @@ def create_exercise_bank():
     if as_common:
         media_status = 'approved' if has_media else 'none'
     else:
-        media_status = 'personal' if has_media else 'none'
+        media_status = 'pending' if has_media else 'none'
 
     exercise = Exercise(
         name=name,
         muscle_group=muscle_group,
         owner_id=owner_id,
-        animation_slug=animation_slug if user.role == 'admin' else None,
+        # Coach/athlète peuvent proposer un slug ; validation Superadmin via promote
+        animation_slug=animation_slug,
         youtube_url=youtube_url,
         custom_gif_url=custom_gif_url,
         machine_brand=machine_brand,
@@ -3702,8 +3938,10 @@ def create_exercise_bank():
     )
     db.session.add(exercise)
     db.session.flush()
-    if owner_id is not None:
-        _queue_promote_to_common('exercise', exercise, user)
+    queue = str(data.get('queue_promote', '1')).lower() not in ('0', 'false', 'no')
+    share_youtube = str(data.get('share_youtube', '1')).lower() not in ('0', 'false', 'no')
+    if owner_id is not None and queue:
+        _queue_promote_to_common('exercise', exercise, user, share_youtube=share_youtube)
     db.session.commit()
     return jsonify(exercise.to_dict()), 201
 
@@ -3768,9 +4006,9 @@ def update_exercise_bank(exercise_id):
             exercise.youtube_url = normalize_youtube_url(data.get('youtube_url'))
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
-    if 'custom_gif_url' in data and user.role == 'admin':
+    if 'custom_gif_url' in data and (user.role == 'admin' or exercise.owner_id == user.id):
         exercise.custom_gif_url = (data.get('custom_gif_url') or '').strip() or None
-    if 'animation_slug' in data and user.role == 'admin':
+    if 'animation_slug' in data and (user.role == 'admin' or exercise.owner_id == user.id):
         exercise.animation_slug = (data.get('animation_slug') or '').strip() or None
     if 'machine_brand' in data or 'machine_image_key' in data:
         can_link = user.role == 'admin' or exercise.owner_id == user.id
@@ -3798,8 +4036,8 @@ def update_exercise_bank(exercise_id):
     if exercise.animation_slug or exercise.youtube_url or exercise.custom_gif_url:
         if exercise.owner_id is None:
             exercise.media_status = 'approved'
-        elif exercise.media_status == 'none':
-            exercise.media_status = 'personal'
+        else:
+            exercise.media_status = 'pending'
     else:
         exercise.media_status = 'none'
     db.session.commit()
@@ -3871,20 +4109,11 @@ def update_exercise_bank_media(exercise_id):
         exercise.media_status = 'none'
 
     queue = str(data.get('queue_promote') or form.get('queue_promote') or '1') not in ('0', 'false', 'False')
+    share_raw = data.get('share_youtube') if 'share_youtube' in data else form.get('share_youtube')
+    share_youtube = str(share_raw if share_raw is not None else '1').lower() not in ('0', 'false', 'no')
     if queue and exercise.owner_id is not None:
-        req = _queue_promote_to_common('exercise', exercise, user)
-        if req and (exercise.youtube_url or exercise.custom_gif_url):
-            try:
-                payload = json.loads(req.payload or '{}')
-            except (TypeError, ValueError):
-                payload = {}
-            payload['action'] = 'promote_to_common'
-            payload['youtube_url'] = exercise.youtube_url
-            payload['custom_gif_url'] = exercise.custom_gif_url
-            payload['animation_slug'] = exercise.animation_slug
-            payload['media_status'] = 'approved'
-            req.payload = json.dumps(payload, ensure_ascii=False)
-            req.message = 'Publication média (YouTube / GIF) en banque commune'
+        req = _queue_promote_to_common('exercise', exercise, user, share_youtube=share_youtube)
+        if req and (exercise.youtube_url or exercise.custom_gif_url or exercise.animation_slug):
             exercise.media_status = 'pending'
 
     db.session.commit()
@@ -3911,7 +4140,6 @@ def _personal_media_owners(user):
         owners.append(int(user.id))
     if role == 'athlete' and getattr(user, 'coach_id', None):
         owners.append(int(user.coach_id))
-    # dédup en préservant l’ordre (perso d’abord, puis coach)
     seen = set()
     ordered = []
     for oid in owners:
@@ -4027,6 +4255,7 @@ def _resolve_exercise_media_batch(names, user):
 
 
 def _merge_machine_fields(payload: dict, common, personal) -> dict:
+    """Préfère perso puis commune pour marque / photo catalogue."""
     from app.machine_catalog import machine_image_public_url
 
     src = None
@@ -4101,6 +4330,7 @@ def serve_machine_catalog_media(key):
     if not is_safe_machine_image_key(key):
         return jsonify({'error': 'Fichier invalide'}), 400
     root = machine_catalog_storage_dir()
+    # send_from_directory n'aime pas les sous-dossiers via basename seul
     path = root / key.replace('\\', '/')
     if not path.is_file():
         return jsonify({'error': 'Introuvable'}), 404
@@ -4215,6 +4445,297 @@ def admin_exercise_active_program_usage():
             'athletes': athletes,
         }
     return jsonify({'by_name': by_name})
+
+
+def _collect_used_exercise_names():
+    """Noms d’exos utilisés dans les perfs et les programmes (tous athlètes)."""
+    from sqlalchemy import func
+
+    buckets = {}
+
+    def ensure(raw):
+        raw = (raw or '').strip()
+        if not raw:
+            return None
+        buckets.setdefault(raw, {
+            'performances': 0,
+            'program_entries': 0,
+            'athletes': {},
+        })
+        return raw
+
+    def add_athlete(raw, athlete_id, display_name, username):
+        if athlete_id is None:
+            return
+        label = (display_name or username or f'#{athlete_id}').strip()
+        buckets[raw]['athletes'][int(athlete_id)] = label
+
+    perf_rows = (
+        db.session.query(
+            PerformanceEntry.exercise,
+            PerformanceEntry.athlete_id,
+            func.count(PerformanceEntry.id),
+            User.display_name,
+            User.username,
+        )
+        .join(User, User.id == PerformanceEntry.athlete_id)
+        .group_by(
+            PerformanceEntry.exercise,
+            PerformanceEntry.athlete_id,
+            User.display_name,
+            User.username,
+        )
+        .all()
+    )
+    for exercise, athlete_id, count, display_name, username in perf_rows:
+        raw = ensure(exercise)
+        if not raw:
+            continue
+        buckets[raw]['performances'] += int(count or 0)
+        add_athlete(raw, athlete_id, display_name, username)
+
+    entry_rows = (
+        db.session.query(
+            ExerciseEntry.name,
+            Program.athlete_id,
+            func.count(ExerciseEntry.id),
+            User.display_name,
+            User.username,
+        )
+        .join(ProgramSession, ExerciseEntry.session_id == ProgramSession.id)
+        .join(Program, ProgramSession.program_id == Program.id)
+        .outerjoin(User, User.id == Program.athlete_id)
+        .filter(Program.is_template.is_(False))
+        .group_by(
+            ExerciseEntry.name,
+            Program.athlete_id,
+            User.display_name,
+            User.username,
+        )
+        .all()
+    )
+    for name, athlete_id, count, display_name, username in entry_rows:
+        raw = ensure(name)
+        if not raw:
+            continue
+        buckets[raw]['program_entries'] += int(count or 0)
+        add_athlete(raw, athlete_id, display_name, username)
+    return buckets
+
+
+def _orphan_bank_suggestions(orphan_name, bank_rows, limit=8):
+    ot = _bank_name_tokens(orphan_name)
+    fold_o = _fold_stats_exercise_name(orphan_name)
+    scored = []
+    for ex in bank_rows:
+        fold_b = _fold_stats_exercise_name(ex.name)
+        bt = _bank_name_tokens(ex.name)
+        inter = ot & bt
+        prefix = bool(
+            fold_o and fold_b and (fold_b.startswith(fold_o) or fold_o.startswith(fold_b))
+        )
+        if not inter and not prefix:
+            continue
+        union = ot | bt
+        score = (len(inter) / max(len(union), 1)) + (0.45 if prefix else 0.0)
+        if ex.owner_id is None:
+            score += 0.05
+        scored.append((score, ex))
+    scored.sort(key=lambda item: (-item[0], (item[1].name or '').lower()))
+    out = []
+    for score, ex in scored[:limit]:
+        payload = ex.to_dict()
+        out.append({
+            'id': ex.id,
+            'name': ex.name,
+            'muscle_group': ex.muscle_group,
+            'owner_id': ex.owner_id,
+            'is_personal': ex.owner_id is not None,
+            'machine_brand': ex.machine_brand,
+            'machine_image_key': ex.machine_image_key,
+            'machine_image_url': payload.get('machine_image_url'),
+            'has_media': payload.get('has_media'),
+            'score': round(score, 3),
+        })
+    return out
+
+
+def _list_orphan_exercise_groups():
+    bank_rows = Exercise.query.all()
+    exact = {e.name for e in bank_rows if e.name}
+    folded = {_fold_stats_exercise_name(e.name) for e in bank_rows if e.name}
+    used = _collect_used_exercise_names()
+    groups = {}
+    for raw, meta in used.items():
+        if raw in exact:
+            continue
+        key = _fold_stats_exercise_name(raw)
+        if not key or key in folded:
+            continue
+        group = groups.setdefault(key, {
+            'fold': key,
+            'aliases': [],
+            'alias_counts': {},
+            'performances': 0,
+            'program_entries': 0,
+            'athletes': {},
+        })
+        group['aliases'].append(raw)
+        group['alias_counts'][raw] = meta['performances'] + meta['program_entries']
+        group['performances'] += meta['performances']
+        group['program_entries'] += meta['program_entries']
+        group['athletes'].update(meta['athletes'])
+
+    orphans = []
+    for group in groups.values():
+        name = max(group['aliases'], key=lambda n: (group['alias_counts'][n], n))
+        athletes = [
+            {'id': aid, 'display_name': label}
+            for aid, label in sorted(
+                group['athletes'].items(),
+                key=lambda item: (item[1] or '').lower(),
+            )
+        ]
+        orphans.append({
+            'name': name,
+            'fold': group['fold'],
+            'aliases': sorted(group['aliases'], key=lambda n: n.lower()),
+            'performances': group['performances'],
+            'program_entries': group['program_entries'],
+            'athletes': athletes,
+            'suggestions': _orphan_bank_suggestions(name, bank_rows),
+        })
+    orphans.sort(key=lambda row: (
+        -(row['performances'] + row['program_entries']),
+        (row['name'] or '').lower(),
+    ))
+    return orphans
+
+
+def _orphan_group_for_name(name):
+    name = (name or '').strip()
+    if not name:
+        return None
+    key = _fold_stats_exercise_name(name)
+    for group in _list_orphan_exercise_groups():
+        if group['name'] == name or name in group['aliases'] or group['fold'] == key:
+            return group
+    return None
+
+
+def _retarget_orphan_aliases(aliases, new_name):
+    for old in aliases or []:
+        _retarget_exercise_name(old, new_name)
+
+
+def _admin_machine_fields(data):
+    from app.machine_catalog import normalize_machine_image_key
+    machine_brand = None
+    machine_image_key = None
+    if 'machine_brand' in data or 'machine_image_key' in data:
+        machine_brand = (data.get('machine_brand') or '').strip() or None
+        if machine_brand and len(machine_brand) > 64:
+            machine_brand = machine_brand[:64]
+        machine_image_key = normalize_machine_image_key(data.get('machine_image_key'))
+    return machine_brand, machine_image_key
+
+
+@api_bp.get('/admin/exercise-bank/orphans')
+@login_required
+def admin_exercise_bank_orphans():
+    """Superadmin : noms utilisés en suivi / programme absents de la banque (stats « Autre »)."""
+    if request.current_user.role != 'admin':
+        return _deny_manage()
+    return jsonify({
+        'muscle_groups': MUSCLE_GROUPS,
+        'orphans': _list_orphan_exercise_groups(),
+    })
+
+
+@api_bp.post('/admin/exercise-bank/orphans/create')
+@login_required
+def admin_exercise_bank_orphan_create():
+    """Superadmin : crée une fiche banque pour un nom hors banque, avec muscle et image."""
+    if request.current_user.role != 'admin':
+        return _deny_manage()
+    data = request.get_json(silent=True) or {}
+    source_name = (data.get('name') or '').strip()
+    muscle_group = data.get('muscle_group')
+    if not source_name or muscle_group not in MUSCLE_GROUPS:
+        return jsonify({'error': 'name et muscle_group (valide) requis'}), 400
+    group = _orphan_group_for_name(source_name)
+    if not group:
+        return jsonify({'error': 'Ce nom est déjà rattaché à la banque'}), 409
+    bank_name = (data.get('bank_name') or group['name'] or source_name).strip()
+    if not bank_name:
+        return jsonify({'error': 'name requis'}), 400
+    if Exercise.query.filter_by(name=bank_name).first():
+        return jsonify({'error': 'Cet exercice existe déjà'}), 409
+    fold_hit = next(
+        (
+            e for e in Exercise.query.all()
+            if _fold_stats_exercise_name(e.name) == _fold_stats_exercise_name(bank_name)
+        ),
+        None,
+    )
+    if fold_hit:
+        return jsonify({
+            'error': 'Une fiche banque correspond déjà à ce nom. Rattache-le plutôt.',
+            'exercise_id': fold_hit.id,
+        }), 409
+    try:
+        machine_brand, machine_image_key = _admin_machine_fields(data)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+    exercise = Exercise(
+        name=bank_name,
+        muscle_group=muscle_group,
+        owner_id=None,
+        machine_brand=machine_brand,
+        machine_image_key=machine_image_key,
+        media_status='none',
+    )
+    db.session.add(exercise)
+    db.session.flush()
+    aliases = list(group['aliases'])
+    if bank_name not in aliases:
+        aliases.append(source_name)
+    _retarget_orphan_aliases(aliases, bank_name)
+    db.session.commit()
+    return jsonify({'ok': True, 'exercise': exercise.to_dict()}), 201
+
+
+@api_bp.post('/admin/exercise-bank/orphans/link')
+@login_required
+def admin_exercise_bank_orphan_link():
+    """Superadmin : rattache un nom hors banque à une fiche existante (programmes + perfs)."""
+    if request.current_user.role != 'admin':
+        return _deny_manage()
+    data = request.get_json(silent=True) or {}
+    source_name = (data.get('name') or '').strip()
+    try:
+        exercise_id = int(data.get('exercise_id'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'name et exercise_id requis'}), 400
+    if not source_name:
+        return jsonify({'error': 'name et exercise_id requis'}), 400
+    group = _orphan_group_for_name(source_name)
+    if not group:
+        return jsonify({'error': 'Ce nom est déjà rattaché à la banque'}), 409
+    target = Exercise.query.get(exercise_id)
+    if not target:
+        return jsonify({'error': 'Exercice introuvable'}), 404
+    aliases = list(group['aliases'])
+    if source_name not in aliases:
+        aliases.append(source_name)
+    _retarget_orphan_aliases(aliases, target.name)
+    db.session.commit()
+    return jsonify({
+        'ok': True,
+        'exercise': target.to_dict(),
+        'retargeted_from': aliases,
+    })
 
 
 @api_bp.post('/exercise-bank/<int:exercise_id>/replace-and-delete')
@@ -4709,7 +5230,6 @@ def me_withings_sync():
     })
 
 
-
 # ------------------------------------------------------------ PERFORMANCE -
 
 @api_bp.get('/performance')
@@ -4746,6 +5266,53 @@ def list_performance():
     return jsonify([e.to_dict() for e in entries])
 
 
+def _perf_entries_for_exercise_names(athlete_id, names, per_name_limit=40):
+    """Dernières perfs par exo : match exact, sinon nom normalisé (accents / suffixe perso)."""
+    from app.exercise_animation_map import normalize_exercise_name
+
+    names = [str(e).strip() for e in names if str(e).strip()]
+    by_ex = {n: [] for n in names}
+    if not names:
+        return by_ex
+
+    # Borné : sans fenêtre ni limite, ouvrir une séance scannait tout l'historique.
+    since = date.today() - timedelta(days=365)
+    exact = (PerformanceEntry.query
+             .filter(PerformanceEntry.athlete_id == athlete_id,
+                     PerformanceEntry.exercise.in_(names),
+                     PerformanceEntry.entry_date >= since)
+             .order_by(PerformanceEntry.entry_date.desc(), PerformanceEntry.series_number)
+             .limit(max(200, len(names) * per_name_limit))
+             .all())
+    for e in exact:
+        bucket = by_ex.setdefault(e.exercise, [])
+        if len(bucket) < per_name_limit:
+            bucket.append(e)
+
+    missing = [n for n in names if not by_ex.get(n)]
+    if missing:
+        wanted = {normalize_exercise_name(n): n for n in missing}
+        # Fenêtre raisonnable : perfs récentes de l’athlète, regroupées par nom normalisé
+        recent = (PerformanceEntry.query
+                  .filter_by(athlete_id=athlete_id)
+                  .order_by(PerformanceEntry.entry_date.desc(), PerformanceEntry.series_number)
+                  .limit(800)
+                  .all())
+        fuzzy_buckets = {}
+        for e in recent:
+            key = normalize_exercise_name(e.exercise)
+            if key not in wanted:
+                continue
+            target = wanted[key]
+            bucket = fuzzy_buckets.setdefault(target, [])
+            if len(bucket) < per_name_limit:
+                bucket.append(e)
+        for n, rows in fuzzy_buckets.items():
+            by_ex[n] = rows
+
+    return {n: [e.to_dict() for e in by_ex.get(n, [])] for n in names}
+
+
 @api_bp.get('/performance/last-for-exercise')
 @login_required
 def last_performance_for_exercise():
@@ -4753,11 +5320,8 @@ def last_performance_for_exercise():
     exercise = request.args.get('exercise')
     if not athlete_id or not exercise:
         return jsonify({'error': 'athlete_id et exercise requis'}), 400
-    entries = (PerformanceEntry.query
-               .filter_by(athlete_id=athlete_id, exercise=exercise)
-               .order_by(PerformanceEntry.entry_date.desc(), PerformanceEntry.series_number)
-               .limit(40).all())
-    return jsonify([e.to_dict() for e in entries])
+    mapped = _perf_entries_for_exercise_names(athlete_id, [exercise])
+    return jsonify(mapped.get(exercise.strip(), []))
 
 
 @api_bp.post('/performance/last-for-exercises')
@@ -4769,32 +5333,16 @@ def last_performance_for_exercises():
     exercises = data.get('exercises') or []
     if not athlete_id:
         return jsonify({'error': 'athlete_id requis'}), 400
-    names = [str(e).strip() for e in exercises if str(e).strip()]
-    if not names:
-        return jsonify({})
-    # Borné : sans fenêtre ni limite, ouvrir une séance scannait tout l'historique.
-    since = date.today() - timedelta(days=365)
-    entries = (PerformanceEntry.query
-               .filter(PerformanceEntry.athlete_id == athlete_id,
-                       PerformanceEntry.exercise.in_(names),
-                       PerformanceEntry.entry_date >= since)
-               .order_by(PerformanceEntry.entry_date.desc(), PerformanceEntry.series_number)
-               .limit(max(200, len(names) * 60))
-               .all())
-    by_ex = {}
-    for e in entries:
-        bucket = by_ex.setdefault(e.exercise, [])
-        if len(bucket) < 40:
-            bucket.append(e.to_dict())
-    for name in names:
-        by_ex.setdefault(name, [])
-    return jsonify(by_ex)
+    return jsonify(_perf_entries_for_exercise_names(athlete_id, exercises))
 
 
 @api_bp.post('/performance')
 @login_required
 def create_performance():
-    """Crée une série — idempotent : même athlète/date/exo/n° (et session) → update."""
+    """Crée une série — idempotent : même athlète/date/exo/n° (et session) → update.
+
+    Évite les doublons dus au double-tap / file offline qui postaient 2 INSERT.
+    """
     data = request.get_json(silent=True) or {}
     athlete_id = request.current_user.id if request.current_user.role == 'athlete' else data.get('athlete_id')
     exercise = (data.get('exercise') or '').strip()
@@ -4821,6 +5369,7 @@ def create_performance():
                 .first()
             )
             if existing is None:
+                # Orphelins (session null) issus d'anciens clients / courses
                 existing = (
                     q.filter(PerformanceEntry.program_session_id.is_(None))
                     .order_by(PerformanceEntry.id.desc())
@@ -4888,7 +5437,7 @@ def stats_tonnage_by_muscle():
                .filter(PerformanceEntry.athlete_id == athlete_id,
                        PerformanceEntry.entry_date >= cutoff)
                .all())
-    muscle_by_name = _exercise_muscle_by_name()
+    muscle_by_name = _muscle_by_name_for_perfs(entries)
 
     totals = {}
     trend = {}
@@ -4958,11 +5507,19 @@ def performance_remarks():
     athlete_id = _scope_athlete_id(request.args.get('athlete_id'))
     if athlete_id is None:
         return jsonify({'error': 'athlete_id requis'}), 400
-    limit = int(request.args.get('limit', 30))
-    entries = (PerformanceEntry.query
-               .filter(PerformanceEntry.athlete_id == athlete_id,
-                       PerformanceEntry.notes.isnot(None), PerformanceEntry.notes != '')
-               .order_by(PerformanceEntry.entry_date.desc(), PerformanceEntry.id.desc())
+    limit = max(1, min(int(request.args.get('limit', 30)), 100))
+    days = request.args.get('days')
+    q = (PerformanceEntry.query
+         .filter(PerformanceEntry.athlete_id == athlete_id,
+                 PerformanceEntry.notes.isnot(None), PerformanceEntry.notes != ''))
+    if days is not None:
+        try:
+            days_n = max(1, min(int(days), 365))
+        except (TypeError, ValueError):
+            days_n = 10
+        since = date.today() - timedelta(days=days_n - 1)
+        q = q.filter(PerformanceEntry.entry_date >= since)
+    entries = (q.order_by(PerformanceEntry.entry_date.desc(), PerformanceEntry.id.desc())
                .limit(limit).all())
     return jsonify([
         {
@@ -4974,7 +5531,6 @@ def performance_remarks():
         }
         for e in entries
     ])
-
 
 
 @api_bp.get('/performance/exercise-personal-notes')
@@ -5106,7 +5662,6 @@ def put_exercise_coach_remark():
         'notes': entry.notes or '',
         'id': entry.id,
     })
-
 
 
 # ------------------------------------------------------- POINTS D'ATTENTION -
@@ -5288,7 +5843,10 @@ def _health_metrics_for_range(athlete_id, start, end):
 
 
 def _dedupe_perf_series(perf):
-    """Garde la ligne au plus grand id par (athlète, date, exo, n° série, session)."""
+    """Garde la ligne au plus grand id par (athlète, date, exo, n° série, session).
+
+    Protège Easy Bilan / stats si d'anciens doublons existent encore en BDD.
+    """
     best = {}
     for e in perf:
         key = (
@@ -5302,6 +5860,44 @@ def _dedupe_perf_series(perf):
         if prev is None or (getattr(e, 'id', 0) or 0) > (getattr(prev, 'id', 0) or 0):
             best[key] = e
     return list(best.values())
+
+
+def _bank_muscle_maps():
+    """Index banque : nom exact + nom foldé (préfère la fiche commune)."""
+    exact = {}
+    folded = {}
+    rows = db.session.query(Exercise.name, Exercise.muscle_group, Exercise.owner_id).all()
+    for name, muscle, owner_id in rows:
+        if not name or not muscle:
+            continue
+        exact[name] = muscle
+        key = _fold_stats_exercise_name(name)
+        if not key:
+            continue
+        prev = folded.get(key)
+        if prev is None or (prev[1] is not None and owner_id is None):
+            folded[key] = (muscle, owner_id)
+    return exact, {key: muscle for key, (muscle, _owner) in folded.items()}
+
+
+def _muscle_for_logged_names(names):
+    """Muscle banque pour des noms loggés : exact, sinon variante casse / accents / suffixe."""
+    names = {n for n in (names or []) if n}
+    if not names:
+        return {}
+    exact, folded = _bank_muscle_maps()
+    out = {}
+    for name in names:
+        muscle = exact.get(name) or folded.get(_fold_stats_exercise_name(name))
+        if muscle:
+            out[name] = muscle
+    return out
+
+
+def _muscle_by_name_for_perfs(perf_rows):
+    """Lookup muscle groups only for exercise names present in perfs."""
+    names = {getattr(p, 'exercise', None) for p in (perf_rows or []) if getattr(p, 'exercise', None)}
+    return _muscle_for_logged_names(names)
 
 
 def _muscle_tonnage_from_rows(perf, muscle_by_name):
@@ -5325,7 +5921,50 @@ def _muscle_tonnage_for_range(athlete_id, start, end, muscle_by_name):
     return _muscle_tonnage_from_rows(perf, muscle_by_name)
 
 
-def _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b):
+def _series_snapshot_from_rows(perf):
+    """Dernière séance de la période par exercice → séries ordonnées (reps×charge)."""
+    by_ex = {}
+    for e in _dedupe_perf_series(perf):
+        name = (e.exercise or '').strip()
+        if not name:
+            continue
+        d = e.entry_date
+        bucket = by_ex.setdefault(name, {})
+        bucket.setdefault(d, []).append(e)
+
+    out = {}
+    for name, by_date in by_ex.items():
+        last_date = max(by_date.keys())
+        rows = sorted(
+            by_date[last_date],
+            key=lambda e: (e.series_number is None, e.series_number or 0, e.id or 0),
+        )
+        labels = []
+        for e in rows:
+            reps = e.reps
+            load = e.load
+            if reps is None and load is None:
+                continue
+            reps_txt = str(int(reps)) if reps is not None and float(reps) == int(reps) else (
+                str(reps) if reps is not None else '—'
+            )
+            load_txt = str(int(load)) if load is not None and float(load) == int(load) else (
+                str(load) if load is not None else '—'
+            )
+            labels.append({
+                'num': e.series_number,
+                'reps': reps,
+                'load': load,
+                'label': f'{reps_txt}×{load_txt}',
+            })
+        if labels:
+            out[name] = labels
+    return out
+
+
+def _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b, series_a=None, series_b=None):
+    series_a = series_a or {}
+    series_b = series_b or {}
     all_muscles = sorted(set(muscle_a) | set(muscle_b))
     rows = []
     for m in all_muscles:
@@ -5341,7 +5980,14 @@ def _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b):
                 pct = round((ecur - eprev) / eprev * 100)
             else:
                 pct = 100 if ecur else 0
-            ex_detail.append({'name': exn, 'current': ecur, 'previous': eprev, 'diff_pct': pct})
+            ex_detail.append({
+                'name': exn,
+                'current': ecur,
+                'previous': eprev,
+                'diff_pct': pct,
+                'current_series': series_a.get(exn, []),
+                'previous_series': series_b.get(exn, []),
+            })
         rows.append({'muscle': m, 'current': cur, 'previous': prev, 'diff': diff, 'exercises': ex_detail})
     return rows
 
@@ -5350,7 +5996,7 @@ def _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b):
 @login_required
 def stats_weekly_comparison():
     """Comparaison hebdomadaire complete (sante + tonnage par groupe
-    musculaire avec detail par exercice) entre deux semaines A et B."""
+    musculaire avec detail par exercice / séries) entre deux semaines A et B."""
     athlete_id = _scope_athlete_id(request.args.get('athlete_id'))
     if athlete_id is None:
         return jsonify({'error': 'athlete_id requis'}), 400
@@ -5362,10 +6008,22 @@ def stats_weekly_comparison():
     health_a = _health_metrics_for_range(athlete_id, a_start, a_end)
     health_b = _health_metrics_for_range(athlete_id, b_start, b_end)
 
-    muscle_by_name = _exercise_muscle_by_name()
-    muscle_a, ex_a = _muscle_tonnage_for_range(athlete_id, a_start, a_end, muscle_by_name)
-    muscle_b, ex_b = _muscle_tonnage_for_range(athlete_id, b_start, b_end, muscle_by_name)
-    muscle_rows = _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b)
+    perf_a = (PerformanceEntry.query
+              .filter(PerformanceEntry.athlete_id == athlete_id,
+                      PerformanceEntry.entry_date >= a_start,
+                      PerformanceEntry.entry_date <= a_end)
+              .all())
+    perf_b = (PerformanceEntry.query
+              .filter(PerformanceEntry.athlete_id == athlete_id,
+                      PerformanceEntry.entry_date >= b_start,
+                      PerformanceEntry.entry_date <= b_end)
+              .all())
+    muscle_by_name = _muscle_by_name_for_perfs([*perf_a, *perf_b])
+    muscle_a, ex_a = _muscle_tonnage_from_rows(perf_a, muscle_by_name)
+    muscle_b, ex_b = _muscle_tonnage_from_rows(perf_b, muscle_by_name)
+    series_a = _series_snapshot_from_rows(perf_a)
+    series_b = _series_snapshot_from_rows(perf_b)
+    muscle_rows = _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b, series_a, series_b)
 
     def health_row(key, label):
         cur_v, prev_v = health_a[key], health_b[key]
@@ -5425,7 +6083,6 @@ def stats_weekly_overview():
     if athlete_id is None:
         return jsonify({'error': 'athlete_id requis'}), 400
     weeks = max(1, min(int(request.args.get('weeks', 8)), 24))
-    muscle_by_name = _exercise_muscle_by_name()
 
     oldest_start, _ = _week_bounds(weeks - 1)
     _, newest_end = _week_bounds(0)
@@ -5440,6 +6097,7 @@ def stats_weekly_overview():
                         PerformanceEntry.entry_date >= oldest_start,
                         PerformanceEntry.entry_date <= newest_end)
                 .all())
+    muscle_by_name = _muscle_by_name_for_perfs(perf_all)
 
     out = []
     for offset in range(weeks - 1, -1, -1):
@@ -5505,7 +6163,6 @@ def stats_exercises_by_muscle():
     athlete_id = _scope_athlete_id(request.args.get('athlete_id'))
     if athlete_id is None:
         return jsonify({'error': 'athlete_id requis'}), 400
-    muscle_by_name = _exercise_muscle_by_name()
     # Fenêtre bornée + colonnes ciblées : l'historique complet en ORM était un scan de table.
     days = max(30, min(int(request.args.get('days', 365)), 1095))
     since = date.today() - timedelta(days=days)
@@ -5522,6 +6179,9 @@ def stats_exercises_by_muscle():
         )
         .all()
     )
+    muscle_by_name = _muscle_for_logged_names({
+        exercise for exercise, _entry_date, _reps, _load in rows if exercise
+    })
     ex_meta = {}
     for exercise, entry_date, reps, load in rows:
         if not exercise:
@@ -5617,7 +6277,6 @@ def stats_series_breakdown():
         group = 'week'
     muscle_filter = (request.args.get('muscle') or '').strip() or None
     exercise_filter = (request.args.get('exercise') or '').strip() or None
-    muscle_by_name = _exercise_muscle_by_name()
 
     query = PerformanceEntry.query.filter(
         PerformanceEntry.athlete_id == athlete_id,
@@ -5627,6 +6286,7 @@ def stats_series_breakdown():
     if exercise_filter:
         query = query.filter(PerformanceEntry.exercise == exercise_filter)
     entries = query.order_by(PerformanceEntry.entry_date.asc(), PerformanceEntry.series_number.asc()).all()
+    muscle_by_name = _muscle_by_name_for_perfs(entries)
 
     buckets = {}
     total_tonnage = 0.0
@@ -5729,9 +6389,9 @@ def stats_coach_bootstrap():
     athlete_id = _scope_athlete_id(request.args.get('athlete_id'))
     if athlete_id is None:
         return jsonify({'error': 'athlete_id requis'}), 400
-    days = max(1, min(int(request.args.get('days', 180)), 180))
-    weeks = max(1, min(int(request.args.get('weeks', 24)), 24))
-    muscle_by_name = _exercise_muscle_by_name()
+    # Défaut mobile léger (90j / 12 sem) ; client peut monter jusqu'à 180 / 24.
+    days = max(1, min(int(request.args.get('days', 90)), 180))
+    weeks = max(1, min(int(request.args.get('weeks', 12)), 24))
 
     cutoff = date.today() - timedelta(days=days - 1)
     oldest_start, _ = _week_bounds(weeks - 1)
@@ -5747,6 +6407,7 @@ def stats_coach_bootstrap():
                 .filter(PerformanceEntry.athlete_id == athlete_id,
                         PerformanceEntry.entry_date >= range_start)
                 .all())
+    muscle_by_name = _muscle_by_name_for_perfs(perf_all)
 
     # daily activity
     by_date = {}
@@ -5868,13 +6529,30 @@ def stats_coach_bootstrap():
 @api_bp.get('/foods')
 @login_required
 def list_foods():
-    search = request.args.get('q')
+    search = (request.args.get('q') or '').strip()
     owner_scope = _bank_owner_scope_id()
-    query = Food.query.filter(_bank_visibility_filter(Food, owner_scope))
     if search:
-        query = query.filter(Food.name.ilike(f'%{search}%'))
-    foods = query.order_by(Food.name).limit(500).all()
+        # Filtre en mémoire sur cache communs (+ perso scope) : instantané vs LIKE '%q%' MySQL.
+        rows = _personal_foods_lean(owner_scope) + _cached_common_foods_lean()
+        return jsonify(_filter_foods_by_query(rows, search, limit=80))
+    # Sans `q` : ne jamais renvoyer toute la Ciqual (~3–4k) — OOM / écran blanc sur téléphone.
+    # Uniquement les aliments perso du scope, pour l’écran banque.
+    query = Food.query.filter(_bank_visibility_filter(Food, owner_scope))
+    if owner_scope is not None and owner_scope != '__all__':
+        query = query.filter(Food.owner_id == owner_scope)
+    else:
+        query = query.filter(Food.owner_id.isnot(None))
+    foods = query.order_by(Food.name).limit(200).all()
     return jsonify([f.to_dict() for f in foods])
+
+
+@api_bp.get('/foods/search-index')
+@login_required
+def foods_search_index():
+    """Index léger (perso + communs) pour recherche locale instantanée côté client."""
+    owner_scope = _bank_owner_scope_id()
+    rows = _personal_foods_lean(owner_scope) + _cached_common_foods_lean()
+    return jsonify(rows)
 
 
 @api_bp.get('/foods/equivalents')
@@ -5885,7 +6563,8 @@ def list_food_equivalents():
 
     GET ?food_id=&quantity=  ou  POST JSON {food_id, quantity}
     """
-    from app.food_equivalents import find_food_equivalents, portion_macros
+    from types import SimpleNamespace
+    from app.food_equivalents import find_food_equivalents, portion_macros, MIN_G, MAX_G
 
     data = request.get_json(silent=True) or {}
     raw_id = data.get('food_id') if 'food_id' in data else request.args.get('food_id')
@@ -5905,19 +6584,19 @@ def list_food_equivalents():
     if food is None:
         return jsonify({'error': 'Aliment introuvable'}), 404
 
-    from app.food_equivalents import MIN_G, MAX_G
-
     target = portion_macros(food, quantity)
     target_kcals = float(target['kcals'] or 0)
-    # Préfiltre SQL : seuls les aliments dont 10–500 g peuvent viser les kcal cibles
     owner_scope = _bank_owner_scope_id()
-    q = Food.query.filter(_bank_visibility_filter(Food, owner_scope))
+    # Toute la banque visible (perso + Ciqual), pas un extrait alphabétique de 400 noms.
+    rows = _personal_foods_lean(owner_scope) + _cached_common_foods_lean()
     if target_kcals > 0:
-        # kcal/100g ∈ [target/MAX_G*100, target/MIN_G*100] (±15 % marge)
         kcal_lo = max(1.0, target_kcals / MAX_G * 100.0 * 0.85)
         kcal_hi = target_kcals / MIN_G * 100.0 * 1.15
-        q = q.filter(Food.kcal.isnot(None), Food.kcal >= kcal_lo, Food.kcal <= kcal_hi)
-    candidates = q.order_by(Food.name).limit(400).all()
+        rows = [
+            row for row in rows
+            if row.get('kcal') is not None and kcal_lo <= float(row.get('kcal') or 0) <= kcal_hi
+        ]
+    candidates = [SimpleNamespace(**row) for row in rows]
     items = find_food_equivalents(food, quantity, candidates)
     return jsonify({
         'source': {
@@ -5954,9 +6633,12 @@ def create_food():
     )
     db.session.add(food)
     db.session.flush()
-    if owner_id is not None:
+    queue = str(data.get('queue_promote', '1')).lower() not in ('0', 'false', 'no')
+    if owner_id is not None and queue:
         _queue_promote_to_common('food', food, user)
     db.session.commit()
+    if owner_id is None:
+        _invalidate_food_search_cache()
     return jsonify(food.to_dict()), 201
 
 
@@ -5969,7 +6651,7 @@ def update_food(food_id):
     if food.owner_id is None:
         if user.role != 'admin':
             return jsonify({
-                'error': 'Banque commune : crée une demande de modification ou ta version perso',
+                'error': 'Entrée partagée : demande une modification, ou crée ta propre version',
                 'code': 'COMMON_BANK_LOCKED',
             }), 403
     elif food.owner_id != user.id and user.role != 'admin':
@@ -5979,6 +6661,8 @@ def update_food(food_id):
         if field in data:
             setattr(food, field, data[field])
     db.session.commit()
+    if food.owner_id is None:
+        _invalidate_food_search_cache()
     return jsonify(food.to_dict())
 
 
@@ -6052,7 +6736,7 @@ def delete_meal_plan(plan_id):
         return _deny_manage()
     athlete_id = plan.athlete_id
     was_active = bool(plan.is_active)
-    was_template = bool(getattr(plan, 'is_template', False))
+    was_template = bool(plan.is_template)
     db.session.delete(plan)
     db.session.flush()
     if was_active and athlete_id and not was_template:
@@ -6072,8 +6756,8 @@ def delete_meal_plan(plan_id):
 def activate_meal_plan(plan_id):
     plan = MealPlan.query.get_or_404(plan_id)
     user = request.current_user
-    if getattr(plan, 'is_template', False) or not plan.athlete_id:
-        return jsonify({'error': "Impossible d'activer un modèle bibliothèque"}), 400
+    if plan.is_template or not plan.athlete_id:
+        return jsonify({'error': 'Impossible d’activer un modèle bibliothèque'}), 400
     if not _can_manage_athlete(plan.athlete_id, user):
         return _deny_manage(plan.athlete_id)
     MealPlan.query.filter_by(athlete_id=plan.athlete_id, is_active=True, is_template=False).update(
@@ -6111,20 +6795,18 @@ def duplicate_meal_plan(plan_id):
     as_template = bool(data.get('as_template'))
     user = request.current_user
 
-    if as_template or (getattr(source, 'is_template', False) and data.get('athlete_id') is None and user.role == 'coach'):
+    if as_template or (source.is_template and data.get('athlete_id') is None and user.role == 'coach'):
         if user.role not in ('coach', 'admin'):
             return jsonify({'error': 'Réservé au coach'}), 403
         coach_id = user.id if user.role == 'coach' else (source.coach_id or user.id)
         new_plan = _clone_meal_plan(
             source, athlete_id=None, coach_id=coach_id, name=name, is_template=True,
         )
-        new_plan.library_source_id = source.library_source_id or source.id
-        new_plan.library_day = date.today()
         db.session.commit()
         return jsonify(new_plan.to_dict()), 201
 
     athlete_id = data.get('athlete_id') or source.athlete_id
-    if not athlete_id:
+    if athlete_id is None:
         return jsonify({'error': 'athlete_id requis'}), 400
     athlete_id = int(athlete_id)
     if not _can_manage_athlete(athlete_id):
@@ -6135,6 +6817,47 @@ def duplicate_meal_plan(plan_id):
         name=name, is_template=False,
     )
     db.session.flush()
+    _sync_meal_plan_to_coach_library(new_plan)
+    db.session.commit()
+    return jsonify(new_plan.to_dict()), 201
+
+
+@api_bp.get('/coach/library/meal-plans')
+@coach_required
+def list_coach_meal_plan_library():
+    user = request.current_user
+    _backfill_coach_library(user)
+    q = MealPlan.query.filter_by(is_template=True)
+    if user.role == 'coach':
+        q = q.filter_by(coach_id=user.id)
+    plans = q.order_by(MealPlan.created_at.desc()).all()
+    return jsonify([p.to_dict(with_meals=False) for p in plans])
+
+
+@api_bp.post('/coach/library/meal-plans/<int:plan_id>/assign')
+@coach_required
+def assign_library_meal_plan(plan_id):
+    source = MealPlan.query.get_or_404(plan_id)
+    if not source.is_template or not _can_access_meal_plan(source):
+        return jsonify({'error': 'Modèle introuvable'}), 404
+    data = request.get_json(silent=True) or {}
+    athlete_id = data.get('athlete_id')
+    if not athlete_id:
+        return jsonify({'error': 'athlete_id requis'}), 400
+    athlete_id = int(athlete_id)
+    if not _can_manage_athlete(athlete_id):
+        return _deny_manage()
+    name = (data.get('name') or source.name).strip()
+    new_plan = _clone_meal_plan(
+        source, athlete_id=athlete_id, coach_id=_coach_id_for_create(athlete_id),
+        name=name, is_template=False,
+    )
+    db.session.flush()
+    # Assign = copie active chez l’athlète (remplace le plan courant).
+    MealPlan.query.filter_by(athlete_id=athlete_id, is_active=True, is_template=False).update(
+        {'is_active': False}, synchronize_session=False,
+    )
+    new_plan.is_active = True
     _sync_meal_plan_to_coach_library(new_plan)
     db.session.commit()
     return jsonify(new_plan.to_dict()), 201
@@ -6162,6 +6885,7 @@ def add_meal_entry(plan_id):
     db.session.flush()
     if 'equivalents' in data:
         _set_meal_entry_equivalents(entry, data.get('equivalents') or [])
+    _sync_meal_plan_to_coach_library(plan)
     db.session.commit()
     return jsonify(entry.to_dict()), 201
 
@@ -6178,6 +6902,7 @@ def update_meal_entry(entry_id):
         entry.quantity = data['quantity']
     if 'equivalents' in data:
         _set_meal_entry_equivalents(entry, data.get('equivalents') or [])
+    _sync_meal_plan_to_coach_library(plan)
     db.session.commit()
     return jsonify(entry.to_dict())
 
@@ -6193,6 +6918,8 @@ def replace_meal_entry_equivalents(entry_id):
     items = data.get('equivalents') if isinstance(data, dict) else None
     if items is None and isinstance(data, list):
         items = data
+    # Pas de sync bibliothèque ici : cloner tout le plan à chaque coche
+    # faisait timeout / spinner infini sur Railway.
     _set_meal_entry_equivalents(entry, items or [])
     db.session.commit()
     return jsonify(entry.to_dict())
@@ -6206,6 +6933,8 @@ def delete_meal_entry(entry_id):
     if not _can_access_meal_plan(plan):
         return _deny_manage()
     db.session.delete(entry)
+    db.session.flush()
+    _sync_meal_plan_to_coach_library(plan)
     db.session.commit()
     return jsonify({'ok': True})
 
@@ -6222,6 +6951,7 @@ def set_meal_time(plan_id):
         return jsonify({'error': 'meal_number doit être entre 1 et 6'}), 400
     setattr(plan, f'meal_time_{meal_number}', data.get('time'))
     setattr(plan, f'meal_label_{meal_number}', data.get('label'))
+    _sync_meal_plan_to_coach_library(plan)
     db.session.commit()
     return jsonify(plan.to_dict())
 
@@ -6258,7 +6988,7 @@ def create_bank_change_request():
                 'name': _public_name_from_personal(target.name, request.current_user),
             }
         if not message:
-            message = 'Publication en banque commune'
+            message = 'Proposition pour la banque partagée'
     elif target.owner_id is not None:
         return jsonify({'error': 'Uniquement pour la banque commune'}), 400
 
@@ -6275,9 +7005,9 @@ def create_bank_change_request():
     return jsonify({
         **req.to_dict(with_target=True),
         'hint': (
-            'Publication : le Superadmin pourra diffuser cet item à tous'
+            'Proposition envoyée : l’équipe Farmness pourra la rendre disponible pour tous'
             if is_promote
-            else 'Tu peux aussi créer ta version perso avec personal=true'
+            else 'Tu peux aussi créer ta propre version pour un usage personnel'
         ),
     }), 201
 
@@ -6302,7 +7032,12 @@ def list_admin_bank_change_requests():
     if status != 'all':
         query = query.filter_by(status=status)
     rows = query.order_by(BankChangeRequest.created_at.desc()).limit(200).all()
-    return jsonify([r.to_dict(with_target=True) for r in rows])
+    out = []
+    for row in rows:
+        data = row.to_dict(with_target=True)
+        data['similar'] = _similars_for_bank_request(row)
+        out.append(data)
+    return jsonify(out)
 
 
 @api_bp.post('/admin/bank-change-requests/<int:req_id>/approve')
@@ -6388,6 +7123,7 @@ def _clean_note_text(value, max_len=500):
 
 
 def _build_athlete_note_summary(payload, questions=None):
+    """Construit le résumé lisible à partir des réponses + labels des questions."""
     answers = payload if isinstance(payload, dict) else {}
     qs = questions if isinstance(questions, list) else []
     lines = []
@@ -6405,6 +7141,7 @@ def _build_athlete_note_summary(payload, questions=None):
             continue
         label = (q.get('label') or key).strip()
         lines.append(f'{label} : {value}')
+    # Réponses orphelines (anciennes clés encore présentes)
     for key, raw in answers.items():
         if key in seen:
             continue
@@ -6415,8 +7152,10 @@ def _build_athlete_note_summary(payload, questions=None):
 
 
 def _extract_bilan_note_answers(data, questions):
+    """Ne conserve que les clés autorisées (questions actives)."""
     answers = {}
     enabled = [q for q in (questions or []) if q.get('enabled', True) and q.get('key')]
+    # Accepte aussi un objet answers imbriqué
     source = data.get('answers') if isinstance(data.get('answers'), dict) else data
     for q in enabled:
         key = q['key']
@@ -6651,7 +7390,19 @@ def put_athlete_metabolism():
             user.sex = sex
         if 'height_cm' in data:
             user.height_cm = _parse_optional_float(data.get('height_cm'), lo=100, hi=250)
-        if 'birth_date' in data:
+        if 'age_years' in data:
+            from app.metabolism import birth_date_from_age
+            raw_age = data.get('age_years')
+            if raw_age in (None, ''):
+                user.birth_date = None
+            else:
+                age = _parse_optional_int(raw_age, lo=10, hi=100)
+                if age is None:
+                    user.birth_date = None
+                else:
+                    user.birth_date = birth_date_from_age(age)
+        elif 'birth_date' in data:
+            # Compat : ancienne UI date de naissance
             user.birth_date = _parse_optional_date(data.get('birth_date'))
         if 'profile_weight_kg' in data:
             user.profile_weight_kg = _parse_optional_float(data.get('profile_weight_kg'), lo=30, hi=300)
@@ -6705,7 +7456,8 @@ def athlete_weekly_bilan():
     previous_start = current_start - timedelta(days=7)
     current_end = current_start + timedelta(days=6)
     previous_end = previous_start + timedelta(days=6)
-    attention_cutoff = today - timedelta(days=180)
+    # Attention : 90j suffisent pour la 1re paint (vs 180j).
+    attention_cutoff = today - timedelta(days=90)
 
     journal_all = (JournalEntry.query
                    .filter(JournalEntry.athlete_id == user.id,
@@ -6735,10 +7487,12 @@ def athlete_weekly_bilan():
         diff = round(cur_v - prev_v, 1) if cur_v is not None and prev_v is not None else None
         metrics.append({'key': key, 'label': label, 'current': cur_v, 'previous': prev_v, 'diff': diff})
 
-    muscle_by_name = _exercise_muscle_by_name()
+    muscle_by_name = _muscle_by_name_for_perfs(perf_all)
     muscle_a, ex_a = _muscle_tonnage_from_rows(cur_perf, muscle_by_name)
     muscle_b, ex_b = _muscle_tonnage_from_rows(prev_perf, muscle_by_name)
-    muscle_rows = _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b)
+    series_a = _series_snapshot_from_rows(cur_perf)
+    series_b = _series_snapshot_from_rows(prev_perf)
+    muscle_rows = _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b, series_a, series_b)
     series_by_ex = _series_by_exercise_from_rows(perf_all)
     attention = _analyse_attention_from_series(series_by_ex, 0, 1)
 
@@ -6933,12 +7687,7 @@ def weekly_bilan():
     for p in perf_rows:
         perf_by_athlete.setdefault(p.athlete_id, []).append(p)
 
-    # Ne charge que les exercices réellement présents dans les perfs (pas toute la banque).
-    exercise_names = {p.exercise for p in perf_rows if p.exercise}
-    muscle_by_name = {}
-    if exercise_names:
-        for e in Exercise.query.filter(Exercise.name.in_(list(exercise_names))).all():
-            muscle_by_name[e.name] = e.muscle_group
+    muscle_by_name = _muscle_by_name_for_perfs(perf_rows)
 
     markings = (MobileWeeklyBilanMarking.query
                 .filter(MobileWeeklyBilanMarking.athlete_id.in_(athlete_ids),
@@ -6979,7 +7728,9 @@ def weekly_bilan():
 
         muscle_a, ex_a = _muscle_tonnage_from_rows(cur_perf, muscle_by_name)
         muscle_b, ex_b = _muscle_tonnage_from_rows(prev_perf, muscle_by_name)
-        muscle_rows = _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b)
+        series_a = _series_snapshot_from_rows(cur_perf)
+        series_b = _series_snapshot_from_rows(prev_perf)
+        muscle_rows = _build_muscle_rows(muscle_a, ex_a, muscle_b, ex_b, series_a, series_b)
 
         series_by_ex = _series_by_exercise_from_rows(perf_all)
         attention = _analyse_attention_from_series(series_by_ex, 0, 1)

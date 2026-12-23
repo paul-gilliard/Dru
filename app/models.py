@@ -136,6 +136,8 @@ class User(db.Model):
     withings_connected_at = db.Column(db.DateTime, nullable=True)
     # Préférences sync santé (JSON) : weight / steps / sleep_hours / nutrition
     health_sync_prefs = db.Column(db.Text, nullable=True)
+    # Email vérifié (inscription) — les comptes existants sont backfillés confirmés
+    email_confirmed_at = db.Column(db.DateTime, nullable=True)
     # Métabolisme (athlète Indépendant)
     sex = db.Column(db.String(8), nullable=True)
     height_cm = db.Column(db.Float, nullable=True)
@@ -228,6 +230,7 @@ class User(db.Model):
             'id': self.id,
             'username': self.username,
             'email': self.email,
+            'email_confirmed': bool(self.email_confirmed_at) if not self.is_demo else True,
             'role': self.role,
             'display_name': self.display_name or self.username,
             'avatar_url': public_absolute_url(self.avatar_url),
@@ -624,6 +627,8 @@ class Exercise(db.Model):
     name = db.Column(db.String(192), nullable=False, unique=True)
     muscle_group = db.Column(db.String(64), nullable=False)  # Une des valeurs de MUSCLE_GROUPS
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True, index=True)
+    # Code aliment table Ciqual ANSES (import open data Etalab 2.0)
+    ciqual_code = db.Column(db.String(32), nullable=True, unique=True, index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, onupdate=datetime.utcnow)
     # Médias (pack open-source + propositions coach)
@@ -695,6 +700,7 @@ class Food(db.Model):
             'salt': self.salt,
             'owner_id': self.owner_id,
             'is_personal': self.owner_id is not None,
+            'ciqual_code': self.ciqual_code,
         }
 
 

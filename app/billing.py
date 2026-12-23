@@ -454,7 +454,7 @@ def confirm_checkout():
 
     try:
         session = stripe.checkout.Session.retrieve(session_id)
-    except Exception as e:
+    except Exception:
         current_app.logger.exception('stripe session retrieve failed')
         return jsonify({'error': 'Paiement impossible à vérifier. Réessaie dans un instant.'}), 502
 
@@ -464,9 +464,10 @@ def confirm_checkout():
     try:
         _fulfill_payment(pay, payment_intent=getattr(session, 'payment_intent', None))
         db.session.commit()
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({'error': str(e)}), 400
+        current_app.logger.exception('stripe fulfill failed')
+        return jsonify({'error': 'Paiement impossible à finaliser. Contacte le support.'}), 400
 
     db.session.refresh(user)
     return jsonify({'ok': True, 'payment': pay.to_dict(), 'user': user.to_dict()})
@@ -487,8 +488,8 @@ def confirm_apple_purchase():
 
     try:
         payload = verify_storekit_jws(signed)
-    except ValueError as e:
-        return jsonify({'error': 'Achat Apple invalide. Relance l\'achat ou utilise « Restaurer les achats ».', 'code': 'APPLE_JWS_INVALID'}), 400
+    except ValueError:
+        return jsonify({'error': 'Achat Apple invalide. Relance l’achat ou utilise « Restaurer les achats ».', 'code': 'APPLE_JWS_INVALID'}), 400
 
     product_id = str(payload.get('productId') or '')
     transaction_id = str(payload.get('transactionId') or '')
@@ -501,8 +502,8 @@ def confirm_apple_purchase():
 
     try:
         kind, target_tier = plan_for_product(product_id)
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except ValueError:
+        return jsonify({'error': "Cet abonnement n'est pas reconnu. Contacte le support."}), 400
 
     if kind.startswith('athlete') and user.role != 'athlete':
         return jsonify({'error': 'Produit réservé athlète'}), 403
@@ -533,9 +534,10 @@ def confirm_apple_purchase():
     try:
         _fulfill_payment(pay)
         db.session.commit()
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({'error': str(e)}), 400
+        current_app.logger.exception('apple fulfill failed')
+        return jsonify({'error': 'Impossible de valider l’achat Apple. Réessaie ou contacte le support.'}), 400
 
     db.session.refresh(user)
     return jsonify({'ok': True, 'payment': pay.to_dict(), 'user': user.to_dict()})
@@ -703,7 +705,6 @@ def billing_return_page():
     raw_status = (request.args.get('status') or 'success').strip().lower()
     status = raw_status if raw_status in ('success', 'cancel') else 'success'
     session_id = (request.args.get('session_id') or '').strip()
-    # Autorise uniquement un id Checkout Stripe-like (cs_…)
     if session_id and not re.fullmatch(r'cs_[\w\-]+', session_id):
         session_id = ''
     deep = f'farmness://subscription?status={status}'

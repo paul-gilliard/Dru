@@ -323,6 +323,7 @@ def create_app():
                 ('withings_userid', "ALTER TABLE `user` ADD COLUMN withings_userid VARCHAR(64) NULL"),
                 ('withings_connected_at', "ALTER TABLE `user` ADD COLUMN withings_connected_at DATETIME NULL"),
                 ('health_sync_prefs', "ALTER TABLE `user` ADD COLUMN health_sync_prefs TEXT NULL"),
+                ('email_confirmed_at', "ALTER TABLE `user` ADD COLUMN email_confirmed_at DATETIME NULL"),
                 ('sex', "ALTER TABLE `user` ADD COLUMN sex VARCHAR(8) NULL"),
                 ('height_cm', "ALTER TABLE `user` ADD COLUMN height_cm FLOAT NULL"),
                 ('birth_date', "ALTER TABLE `user` ADD COLUMN birth_date DATE NULL"),
@@ -370,6 +371,23 @@ def create_app():
             except Exception:
                 db.session.rollback()
             print("✓ user coach_id / subscription_tier / email / independent_module / bilan / profile / AI credits OK")
+
+            try:
+                inspector6 = sa_inspect6(db.engine)
+                user_cols = {col['name'] for col in inspector6.get_columns('user')}
+            except Exception:
+                pass
+
+            if 'email_confirmed_at' in user_cols:
+                try:
+                    db.session.execute(db.text(
+                        "UPDATE `user` SET email_confirmed_at = COALESCE(email_confirmed_at, CURRENT_TIMESTAMP) "
+                        "WHERE email_confirmed_at IS NULL"
+                    ))
+                    db.session.commit()
+                    print("✓ user.email_confirmed_at backfill OK")
+                except Exception:
+                    db.session.rollback()
 
             # Migration one-shot : ancien jour global coach → chaque athlète sans jour
             try:
@@ -459,6 +477,23 @@ def create_app():
                     db.session.execute(db.text("ALTER TABLE food ADD COLUMN owner_id INT NULL"))
                     db.session.commit()
                     print("✓ food.owner_id OK")
+                fcols = {c['name'] for c in inspector_bank.get_columns('food')}
+                if 'ciqual_code' not in fcols:
+                    try:
+                        db.session.execute(db.text(
+                            "ALTER TABLE food ADD COLUMN ciqual_code VARCHAR(32) NULL"
+                        ))
+                        db.session.commit()
+                        print("✓ food.ciqual_code OK")
+                    except Exception:
+                        db.session.rollback()
+                    try:
+                        db.session.execute(db.text(
+                            "CREATE UNIQUE INDEX ix_food_ciqual_code ON food (ciqual_code)"
+                        ))
+                        db.session.commit()
+                    except Exception:
+                        db.session.rollback()
         except Exception as e:
             db.session.rollback()
             print(f"⚠️ bank owner_id alter skipped: {e}")

@@ -68,6 +68,17 @@ def _age_years(birth_date: date | None, today: date | None = None) -> int | None
     return years if years >= 14 else years  # allow teens but still compute
 
 
+def birth_date_from_age(age_years: int, today: date | None = None) -> date:
+    """Approx. une date de naissance à partir de l’âge (suffisant pour Mifflin)."""
+    today = today or date.today()
+    year = today.year - int(age_years)
+    try:
+        return date(year, today.month, today.day)
+    except ValueError:
+        # 29 févr. → 28 févr.
+        return date(year, today.month, 28)
+
+
 def mifflin_st_jeor(*, sex: str, weight_kg: float, height_cm: float, age_years: int) -> float:
     """BMR Mifflin–St Jeor (kcal/jour). sex: 'm' | 'f'."""
     base = 10.0 * weight_kg + 6.25 * height_cm - 5.0 * age_years
@@ -125,7 +136,7 @@ def compute_metabolism(user, *, weight_kg: float | None = None) -> dict[str, Any
     if height_cm is None or float(height_cm) <= 0:
         missing.append('taille')
     if age is None or age < 10:
-        missing.append('âge (date de naissance)')
+        missing.append('âge')
     if not sex:
         missing.append('sexe')
 

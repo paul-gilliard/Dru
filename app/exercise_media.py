@@ -86,6 +86,7 @@ def public_absolute_url(path_or_url: str | None) -> str | None:
         try:
             base = request.url_root.rstrip('/')
         except RuntimeError:
+            # Hors requête (scripts / boot) : URL relative API
             return path_or_url if path_or_url.startswith('/') else f'/{path_or_url}'
     if path_or_url.startswith('/'):
         return f'{base}{path_or_url}'
