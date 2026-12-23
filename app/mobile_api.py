@@ -10,7 +10,8 @@ from app.mobile_auth import generate_token, login_required, coach_required, admi
 from app.models import (
     User, Availability, Program, ProgramSession, ExerciseEntry,
     JournalEntry, PerformanceEntry, Exercise, Food, MealPlan, MealEntry,
-    MealEntryEquivalent, Objective, MobileWeeklyBilanMarking, CoachingInvitation,
+    MealEntryEquivalent, MealEquivalentOption, MealEquivalentItem,
+    Objective, MobileWeeklyBilanMarking, CoachingInvitation,
     BankChangeRequest, MUSCLE_GROUPS, WeeklyBilanMarking,
     SubscriptionPayment, SecurityEvent, CoachAthletePrivateNote, AthleteExercisePersonalNote,
 )
@@ -1101,6 +1102,98 @@ def _set_meal_entry_equivalents(entry, items):
     return entry
 
 
+def _copy_meal_equivalent_options(source_plan, target_plan_id):
+    for opt in (getattr(source_plan, 'meal_equivalent_options', None) or []):
+        new_opt = MealEquivalentOption(
+            meal_plan_id=target_plan_id,
+            meal_number=opt.meal_number,
+            label=opt.label,
+            position=opt.position,
+        )
+        db.session.add(new_opt)
+        db.session.flush()
+        for item in (opt.items or []):
+            db.session.add(MealEquivalentItem(
+                option_id=new_opt.id,
+                food_id=item.food_id,
+                quantity=item.quantity,
+                position=item.position,
+            ))
+
+
+def _set_meal_equivalent_options(plan, meal_number, options):
+    from app.meal_equivalents import MAX_ITEMS, MAX_OPTIONS
+
+    try:
+        existing = MealEquivalentOption.query.filter_by(
+            meal_plan_id=plan.id, meal_number=meal_number,
+        ).all()
+        for opt in existing:
+            db.session.delete(opt)
+        db.session.flush()
+    except Exception:
+        db.session.rollback()
+        db.create_all()
+        existing = MealEquivalentOption.query.filter_by(
+            meal_plan_id=plan.id, meal_number=meal_number,
+        ).all()
+        for opt in existing:
+            db.session.delete(opt)
+        db.session.flush()
+
+    saved = []
+    seen = set()
+    for idx, raw in enumerate(options or []):
+        if idx >= MAX_OPTIONS:
+            break
+        if not isinstance(raw, dict):
+            continue
+        items_in = raw.get('items') or []
+        parsed = []
+        food_ids = set()
+        for pos, item in enumerate(items_in):
+            if pos >= MAX_ITEMS or not isinstance(item, dict):
+                continue
+            try:
+                food_id = int(item.get('food_id'))
+            except (TypeError, ValueError):
+                continue
+            if food_id in food_ids:
+                continue
+            food = Food.query.get(food_id)
+            if food is None:
+                continue
+            try:
+                qty = float(item.get('quantity') or 100)
+            except (TypeError, ValueError):
+                qty = 100.0
+            qty = max(1.0, min(2000.0, qty))
+            food_ids.add(food_id)
+            parsed.append((food_id, qty, pos))
+        if len(parsed) < 2:
+            continue
+        sig = tuple(sorted((fid, round(qty, 1)) for fid, qty, _pos in parsed))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        label = (raw.get('label') or '').strip()[:160] or None
+        opt = MealEquivalentOption(
+            meal_plan_id=plan.id,
+            meal_number=meal_number,
+            label=label,
+            position=len(saved),
+        )
+        db.session.add(opt)
+        db.session.flush()
+        for food_id, qty, pos in parsed:
+            db.session.add(MealEquivalentItem(
+                option_id=opt.id, food_id=food_id, quantity=qty, position=pos,
+            ))
+        saved.append(opt)
+    db.session.flush()
+    return saved
+
+
 def _clone_meal_plan(source, *, athlete_id, coach_id, name, is_template=False):
     """Deep-copy meals + times/labels + équivalents. Ne commit pas."""
     new_plan = MealPlan(
@@ -1116,6 +1209,7 @@ def _clone_meal_plan(source, *, athlete_id, coach_id, name, is_template=False):
     db.session.add(new_plan)
     db.session.flush()
     _copy_meal_entries_with_equivalents(source.meals, new_plan.id)
+    _copy_meal_equivalent_options(source, new_plan.id)
     return new_plan
 
 
@@ -1171,11 +1265,25 @@ def _meal_plan_content_signature(plan):
             float(meal.quantity) if meal.quantity is not None else None,
             meal.position, eqs,
         ))
+    meal_eqs = []
+    for opt in sorted(
+        list(getattr(plan, 'meal_equivalent_options', None) or []),
+        key=lambda o: (o.meal_number or 0, o.position if o.position is not None else 0, o.id or 0),
+    ):
+        items = tuple(sorted(
+            (
+                (item.food_id, float(item.quantity) if item.quantity is not None else None)
+                for item in (opt.items or [])
+            ),
+            key=lambda t: t[0] or 0,
+        ))
+        meal_eqs.append((opt.meal_number, opt.label or '', items))
     return (
         plan.meal_count,
         times,
         labels,
         tuple(meals),
+        tuple(meal_eqs),
     )
 
 
@@ -1218,12 +1326,15 @@ def _replace_meal_plan_template_from_source(target, source):
     """Remplace repas + horaires du template par ceux du plan live."""
     for meal in list(target.meals):
         db.session.delete(meal)
+    for opt in list(getattr(target, 'meal_equivalent_options', None) or []):
+        db.session.delete(opt)
     target.meal_count = source.meal_count
     for i in range(1, 7):
         setattr(target, f'meal_time_{i}', getattr(source, f'meal_time_{i}'))
         setattr(target, f'meal_label_{i}', getattr(source, f'meal_label_{i}'))
     db.session.flush()
     _copy_meal_entries_with_equivalents(source.meals, target.id)
+    _copy_meal_equivalent_options(source, target.id)
 
 def _sync_program_to_coach_library(program, *, actor=None, force=False):
     """Upsert 1 template / source / jour — uniquement si le contenu a changé. Ne commit pas."""
@@ -1439,6 +1550,18 @@ def _purge_user_data(user_id):
                 MealEntryEquivalent.meal_entry_id.in_(entry_ids)
             ).delete(synchronize_session=False)
         MealEntry.query.filter(MealEntry.meal_plan_id.in_(plan_ids)).delete(synchronize_session=False)
+        option_ids = [
+            o.id for o in MealEquivalentOption.query.filter(
+                MealEquivalentOption.meal_plan_id.in_(plan_ids)
+            ).all()
+        ]
+        if option_ids:
+            MealEquivalentItem.query.filter(
+                MealEquivalentItem.option_id.in_(option_ids)
+            ).delete(synchronize_session=False)
+            MealEquivalentOption.query.filter(
+                MealEquivalentOption.id.in_(option_ids)
+            ).delete(synchronize_session=False)
     MealPlan.query.filter_by(athlete_id=user_id).delete(synchronize_session=False)
     for tmpl in MealPlan.query.filter_by(coach_id=user_id, is_template=True).all():
         tmpl_entry_ids = [e.id for e in MealEntry.query.filter_by(meal_plan_id=tmpl.id).all()]
@@ -1447,6 +1570,14 @@ def _purge_user_data(user_id):
                 MealEntryEquivalent.meal_entry_id.in_(tmpl_entry_ids)
             ).delete(synchronize_session=False)
             MealEntry.query.filter_by(meal_plan_id=tmpl.id).delete(synchronize_session=False)
+        tmpl_option_ids = [o.id for o in MealEquivalentOption.query.filter_by(meal_plan_id=tmpl.id).all()]
+        if tmpl_option_ids:
+            MealEquivalentItem.query.filter(
+                MealEquivalentItem.option_id.in_(tmpl_option_ids)
+            ).delete(synchronize_session=False)
+            MealEquivalentOption.query.filter(
+                MealEquivalentOption.id.in_(tmpl_option_ids)
+            ).delete(synchronize_session=False)
         db.session.delete(tmpl)
     MealPlan.query.filter_by(coach_id=user_id).update({'coach_id': None}, synchronize_session=False)
 
@@ -1484,6 +1615,9 @@ def _purge_user_data(user_id):
     if owned_food_ids:
         MealEntryEquivalent.query.filter(
             MealEntryEquivalent.food_id.in_(owned_food_ids)
+        ).delete(synchronize_session=False)
+        MealEquivalentItem.query.filter(
+            MealEquivalentItem.food_id.in_(owned_food_ids)
         ).delete(synchronize_session=False)
         MealEntry.query.filter(MealEntry.food_id.in_(owned_food_ids)).delete(synchronize_session=False)
         Food.query.filter(Food.id.in_(owned_food_ids)).delete(synchronize_session=False)
@@ -6675,9 +6809,115 @@ def delete_food(food_id):
         return jsonify({'error': 'Impossible de supprimer une entrée commune'}), 403
     if food.owner_id != user.id and user.role != 'admin':
         return _deny_manage()
+    MealEquivalentItem.query.filter_by(food_id=food.id).delete(synchronize_session=False)
     db.session.delete(food)
     db.session.commit()
     return jsonify({'ok': True})
+
+
+def _visible_food_namespaces():
+    from types import SimpleNamespace
+    owner_scope = _bank_owner_scope_id()
+    rows = _personal_foods_lean(owner_scope) + _cached_common_foods_lean()
+    return [SimpleNamespace(**row) for row in rows]
+
+
+@api_bp.post('/foods/meal-equivalents/scale')
+@login_required
+def scale_meal_equivalent_foods():
+    """Cale 2 à 4 aliments sur les macros cibles d'un repas."""
+    from app.meal_equivalents import meal_target_from_items, solve_meal_foods
+
+    data = request.get_json(silent=True) or {}
+    raw_items = data.get('items') or data.get('foods') or []
+    foods = []
+    foods_by_id = {}
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            food_id = int(raw.get('food_id'))
+        except (TypeError, ValueError):
+            continue
+        food = Food.query.get(food_id)
+        if food is None or food.id in foods_by_id:
+            continue
+        foods.append(food)
+        foods_by_id[food.id] = food
+    if len(foods) < 1:
+        return jsonify({'error': 'Choisis au moins un aliment'}), 400
+    if len(foods) > 4:
+        foods = foods[:4]
+
+    target = data.get('target') if isinstance(data.get('target'), dict) else None
+    if not target:
+        target = meal_target_from_items(raw_items, foods_by_id)
+    else:
+        target = {
+            'kcals': float(target.get('kcals') or 0),
+            'proteins': float(target.get('proteins') or 0),
+            'carbs': float(target.get('carbs') or 0),
+            'lipids': float(target.get('lipids') or 0),
+        }
+    solved = solve_meal_foods(foods, target, relax_bounds=True)
+    if solved is None:
+        return jsonify({'error': 'Impossible de caler ces aliments sur le repas'}), 422
+    return jsonify({
+        'target': {k: round(v, 1) for k, v in target.items()},
+        'option': solved,
+    })
+
+
+@api_bp.get('/meal-plans/<int:plan_id>/meals/<int:meal_number>/equivalents')
+@api_bp.post('/meal-plans/<int:plan_id>/meals/<int:meal_number>/equivalents/suggest')
+@login_required
+def suggest_meal_equivalents(plan_id, meal_number):
+    """Suggestions de repas équivalents (plats muscu, macros du repas calées)."""
+    from app.meal_equivalents import find_meal_equivalents, meal_target_from_entries
+
+    if meal_number not in range(1, 7):
+        return jsonify({'error': 'meal_number doit être entre 1 et 6'}), 400
+    plan = MealPlan.query.get_or_404(plan_id)
+    if not _can_access_meal_plan(plan):
+        return _deny_manage(plan.athlete_id)
+    entries = [m for m in (plan.meals or []) if m.meal_number == meal_number]
+    target = meal_target_from_entries(entries)
+    foods = _visible_food_namespaces()
+    items = find_meal_equivalents(entries, foods)
+    saved = [
+        opt.to_dict()
+        for opt in (plan.meal_equivalent_options or [])
+        if opt.meal_number == meal_number
+    ]
+    return jsonify({
+        'meal_number': meal_number,
+        'target': {k: round(v, 1) for k, v in target.items()},
+        'suggestions': items,
+        'saved': saved,
+    })
+
+
+@api_bp.put('/meal-plans/<int:plan_id>/meals/<int:meal_number>/equivalents')
+@login_required
+def replace_meal_equivalents(plan_id, meal_number):
+    if meal_number not in range(1, 7):
+        return jsonify({'error': 'meal_number doit être entre 1 et 6'}), 400
+    plan = MealPlan.query.get_or_404(plan_id)
+    if not _can_access_meal_plan(plan):
+        return _deny_manage(plan.athlete_id)
+    data = request.get_json(silent=True) or {}
+    options = data.get('options') if isinstance(data, dict) else None
+    if options is None and isinstance(data, list):
+        options = data
+    _set_meal_equivalent_options(plan, meal_number, options or [])
+    db.session.commit()
+    saved = [
+        opt.to_dict()
+        for opt in MealEquivalentOption.query.filter_by(
+            meal_plan_id=plan.id, meal_number=meal_number,
+        ).order_by(MealEquivalentOption.position).all()
+    ]
+    return jsonify({'meal_number': meal_number, 'options': saved})
 
 
 # ------------------------------------------------------------- MEAL PLANS -
@@ -6692,7 +6932,10 @@ def list_meal_plans():
     q = MealPlan.query.filter_by(athlete_id=athlete_id, is_template=False)
     if with_meals:
         from sqlalchemy.orm import selectinload, joinedload
-        q = q.options(selectinload(MealPlan.meals).joinedload(MealEntry.food))
+        q = q.options(
+            selectinload(MealPlan.meals).joinedload(MealEntry.food),
+            selectinload(MealPlan.meal_equivalent_options).selectinload(MealEquivalentOption.items).joinedload(MealEquivalentItem.food),
+        )
     plans = q.order_by(MealPlan.is_active.desc(), MealPlan.created_at.desc()).all()
     return jsonify([p.to_dict(with_meals=with_meals) for p in plans])
 

@@ -784,6 +784,13 @@ class MealPlan(db.Model):
     athlete = db.relationship('User', foreign_keys=[athlete_id], backref='meal_plans_as_athlete')
     coach = db.relationship('User', foreign_keys=[coach_id], backref='meal_plans_as_coach')
     meals = db.relationship('MealEntry', backref='meal_plan', cascade='all, delete-orphan', order_by='MealEntry.meal_number')
+    meal_equivalent_options = db.relationship(
+        'MealEquivalentOption',
+        backref='meal_plan',
+        cascade='all, delete-orphan',
+        lazy='selectin',
+        order_by='MealEquivalentOption.meal_number, MealEquivalentOption.position',
+    )
 
     def __repr__(self):
         return f'<MealPlan {self.name} for {self.athlete_id}>'
@@ -835,6 +842,14 @@ class MealPlan(db.Model):
             for m in self.meals:
                 meals_by_number.setdefault(m.meal_number, []).append(m.to_dict())
             data['meals_by_number'] = meals_by_number
+            meal_equivalents_by_number = {}
+            try:
+                opts = self.meal_equivalent_options or []
+            except Exception:
+                opts = []
+            for opt in opts:
+                meal_equivalents_by_number.setdefault(opt.meal_number, []).append(opt.to_dict())
+            data['meal_equivalents_by_number'] = meal_equivalents_by_number
         return data
 
 
@@ -895,6 +910,78 @@ class MealEntryEquivalent(db.Model):
     __table_args__ = (
         db.UniqueConstraint('meal_entry_id', 'food_id', name='uq_meal_entry_equiv'),
     )
+
+    def to_dict(self):
+        factor = (self.quantity or 100) / 100.0
+        return {
+            'food_id': self.food_id,
+            'food_name': self.food.name if self.food else '',
+            'quantity': self.quantity,
+            'kcals': (self.food.kcal or 0) * factor if self.food else 0,
+            'proteins': (self.food.proteins or 0) * factor if self.food else 0,
+            'lipids': (self.food.lipids or 0) * factor if self.food else 0,
+            'carbs': (self.food.carbs or 0) * factor if self.food else 0,
+        }
+
+
+class MealEquivalentOption(db.Model):
+    """Repas de substitution (plusieurs aliments) pour un créneau du plan."""
+    __tablename__ = 'meal_equivalent_option'
+    id = db.Column(db.Integer, primary_key=True)
+    meal_plan_id = db.Column(
+        db.Integer, db.ForeignKey('meal_plan.id', ondelete='CASCADE'), nullable=False, index=True,
+    )
+    meal_number = db.Column(db.Integer, nullable=False, index=True)
+    label = db.Column(db.String(160), nullable=True)
+    position = db.Column(db.Integer, nullable=False, default=0)
+
+    items = db.relationship(
+        'MealEquivalentItem',
+        back_populates='option',
+        cascade='all, delete-orphan',
+        lazy='joined',
+        order_by='MealEquivalentItem.position',
+    )
+
+    def totals(self):
+        totals = {'kcals': 0.0, 'proteins': 0.0, 'lipids': 0.0, 'carbs': 0.0}
+        for item in self.items or []:
+            row = item.to_dict()
+            totals['kcals'] += row['kcals']
+            totals['proteins'] += row['proteins']
+            totals['lipids'] += row['lipids']
+            totals['carbs'] += row['carbs']
+        return totals
+
+    def to_dict(self):
+        totals = self.totals()
+        return {
+            'id': self.id,
+            'meal_number': self.meal_number,
+            'label': self.label or '',
+            'position': self.position,
+            'items': [item.to_dict() for item in (self.items or [])],
+            'kcals': totals['kcals'],
+            'proteins': totals['proteins'],
+            'lipids': totals['lipids'],
+            'carbs': totals['carbs'],
+        }
+
+
+class MealEquivalentItem(db.Model):
+    """Aliment d'un repas équivalent."""
+    __tablename__ = 'meal_equivalent_item'
+    id = db.Column(db.Integer, primary_key=True)
+    option_id = db.Column(
+        db.Integer, db.ForeignKey('meal_equivalent_option.id', ondelete='CASCADE'),
+        nullable=False, index=True,
+    )
+    food_id = db.Column(db.Integer, db.ForeignKey('food.id'), nullable=False)
+    quantity = db.Column(db.Float, nullable=False, default=100)
+    position = db.Column(db.Integer, nullable=False, default=0)
+
+    food = db.relationship('Food')
+    option = db.relationship('MealEquivalentOption', back_populates='items')
 
     def to_dict(self):
         factor = (self.quantity or 100) / 100.0
