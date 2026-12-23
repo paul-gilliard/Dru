@@ -485,8 +485,9 @@ def create_app():
                         ))
                         db.session.commit()
                         print("✓ food.ciqual_code OK")
-                    except Exception:
+                    except Exception as e:
                         db.session.rollback()
+                        print(f"⚠️ food.ciqual_code alter skipped: {e}")
                     try:
                         db.session.execute(db.text(
                             "CREATE UNIQUE INDEX ix_food_ciqual_code ON food (ciqual_code)"
@@ -494,6 +495,8 @@ def create_app():
                         db.session.commit()
                     except Exception:
                         db.session.rollback()
+                else:
+                    print("✓ food.ciqual_code present")
         except Exception as e:
             db.session.rollback()
             print(f"⚠️ bank owner_id alter skipped: {e}")

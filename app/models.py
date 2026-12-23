@@ -627,8 +627,6 @@ class Exercise(db.Model):
     name = db.Column(db.String(192), nullable=False, unique=True)
     muscle_group = db.Column(db.String(64), nullable=False)  # Une des valeurs de MUSCLE_GROUPS
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True, index=True)
-    # Code aliment table Ciqual ANSES (import open data Etalab 2.0)
-    ciqual_code = db.Column(db.String(32), nullable=True, unique=True, index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, onupdate=datetime.utcnow)
     # Médias (pack open-source + propositions coach)
@@ -677,6 +675,8 @@ class Food(db.Model):
     fiber = db.Column(db.Float)
     salt = db.Column(db.Float)
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True, index=True)
+    # Code aliment table Ciqual ANSES (import open data Etalab 2.0)
+    ciqual_code = db.Column(db.String(32), nullable=True, unique=True, index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, onupdate=datetime.utcnow)
 
