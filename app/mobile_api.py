@@ -7142,7 +7142,19 @@ def update_meal_entry(entry_id):
         return _deny_manage()
     data = request.get_json(silent=True) or {}
     if 'quantity' in data:
-        entry.quantity = data['quantity']
+        old_qty = float(entry.quantity or 0)
+        new_qty = float(data['quantity'])
+        entry.quantity = new_qty
+        # Recale les équivalents d’aliment sur le nouveau grammage.
+        if (
+            'equivalents' not in data
+            and old_qty > 0
+            and new_qty > 0
+            and abs(new_qty - old_qty) > 1e-6
+        ):
+            ratio = new_qty / old_qty
+            for eq in entry.equivalents or []:
+                eq.quantity = float(eq.quantity or 0) * ratio
     if 'equivalents' in data:
         _set_meal_entry_equivalents(entry, data.get('equivalents') or [])
     _sync_meal_plan_to_coach_library(plan)
